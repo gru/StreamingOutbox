@@ -48,4 +48,14 @@ public sealed class LoadProfileDefaults
     /// (6 параметров на строку, лимит протокола 65535).
     /// </summary>
     public int BatchSize { get; set; } = 100;
+
+    /// <summary>
+    /// Режим записи батчей в PostgreSQL (InsertDelete или WalEmit).
+    /// </summary>
+    public WriterWriteMode WriteMode { get; set; } = WriterWriteMode.InsertDelete;
+
+    /// <summary>
+    /// Префикс сообщений pg_logical_emit_message для режима WalEmit.
+    /// </summary>
+    public string WalMessagePrefix { get; set; } = "outbox";
 }

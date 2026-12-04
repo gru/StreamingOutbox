@@ -44,6 +44,8 @@ public sealed class OutboxWriter(WriterOptions options) : IAsyncDisposable
 
     private const string DeleteSql = "DELETE FROM outbox.messages WHERE id = ANY($1)";
 
+    private const string EmitFrameSql = "SELECT outbox.emit_frame($1, $2)";
+
     private static readonly ConcurrentDictionary<int, string> SqlCache = new();
 
     private static readonly HashSet<string> TransientSqlStates = new()
@@ -57,6 +59,7 @@ public sealed class OutboxWriter(WriterOptions options) : IAsyncDisposable
     };
 
     private volatile string? _sequenceName;
+    private long _walIdSequence = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1000L;
 
     /// <summary>
     /// Единственный DataSource: напрямую через HAProxy; для /ready.
@@ -69,9 +72,29 @@ public sealed class OutboxWriter(WriterOptions options) : IAsyncDisposable
     /// Возвращает те же id на повторных вызовах не обязан; вставка выполняется позже
     /// теми же id (см. WriteBatchAsync). Отмена — OperationCanceledException.
     /// </summary>
-    public async Task<long[]> ReserveIdsAsync(int count, CancellationToken hardCt, CancellationToken stopCt)
+    public Task<long[]> ReserveIdsAsync(int count, CancellationToken hardCt, CancellationToken stopCt) =>
+        ReserveIdsAsync(count, WriterWriteMode.InsertDelete, hardCt, stopCt);
+
+    /// <summary>
+    /// Резервирует count значений id с учётом режима записи (последовательность outbox.messages
+    /// или локальный монотонный счётчик в режиме WalEmit).
+    /// </summary>
+    public async Task<long[]> ReserveIdsAsync(
+        int count,
+        WriterWriteMode writeMode,
+        CancellationToken hardCt,
+        CancellationToken stopCt)
     {
         if (count <= 0) return Array.Empty<long>();
+        if (writeMode == WriterWriteMode.WalEmit)
+        {
+            var end = Interlocked.Add(ref _walIdSequence, count);
+            var start = end - count + 1;
+            var walIds = new long[count];
+            for (var idx = 0; idx < count; idx++) walIds[idx] = start + idx;
+            return walIds;
+        }
+
         var source = Source;
         var attempts = 0;
 
@@ -114,11 +137,25 @@ public sealed class OutboxWriter(WriterOptions options) : IAsyncDisposable
     /// Транзиентные сбои ретраятся теми же id. hardCt прерывает попытки немедленно;
     /// stopCt — только ожидание между ретраями.
     /// </summary>
-    public async Task<BatchResult> WriteBatchAsync(GeneratedMessage[] batch,
-        CancellationToken hardCt, CancellationToken stopCt)
+    public Task<BatchResult> WriteBatchAsync(
+        GeneratedMessage[] batch,
+        CancellationToken hardCt,
+        CancellationToken stopCt) =>
+        WriteBatchAsync(batch, WriterWriteMode.InsertDelete, "outbox", hardCt, stopCt);
+
+    /// <summary>
+    /// Записывает батч в выбранном режиме (InsertDelete в outbox.messages или WalEmit через outbox.emit_frame).
+    /// </summary>
+    public async Task<BatchResult> WriteBatchAsync(
+        GeneratedMessage[] batch,
+        WriterWriteMode writeMode,
+        string walMessagePrefix,
+        CancellationToken hardCt,
+        CancellationToken stopCt)
     {
         var source = Source;
-        var sql = SqlCache.GetOrAdd(batch.Length, BuildInsertSql);
+        var sql = writeMode == WriterWriteMode.WalEmit ? null : SqlCache.GetOrAdd(batch.Length, BuildInsertSql);
+        var frame = writeMode == WriterWriteMode.WalEmit ? WalFrameEncoder.Encode(batch) : null;
         var ids = new long[batch.Length];
         for (var i = 0; i < batch.Length; i++) ids[i] = batch[i].Id;
         var attempts = 0;
@@ -133,20 +170,30 @@ public sealed class OutboxWriter(WriterOptions options) : IAsyncDisposable
                 await using var conn = await source.OpenConnectionAsync(hardCt);
                 await using var tx = await conn.BeginTransactionAsync(hardCt);
 
-                await using (var insert = new NpgsqlCommand(sql, conn, tx))
+                if (writeMode == WriterWriteMode.WalEmit)
                 {
-                    AddParameters(insert, batch);
-                    await insert.ExecuteNonQueryAsync(hardCt);
+                    await using var emit = new NpgsqlCommand(EmitFrameSql, conn, tx);
+                    emit.Parameters.Add(new NpgsqlParameter<byte[]> { NpgsqlDbType = NpgsqlDbType.Bytea, TypedValue = frame! });
+                    emit.Parameters.Add(new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = walMessagePrefix });
+                    await emit.ExecuteNonQueryAsync(hardCt);
                 }
-
-                await using (var delete = new NpgsqlCommand(DeleteSql, conn, tx))
+                else
                 {
-                    delete.Parameters.Add(new NpgsqlParameter<long[]>
+                    await using (var insert = new NpgsqlCommand(sql!, conn, tx))
                     {
-                        NpgsqlDbType = NpgsqlDbType.Bigint | NpgsqlDbType.Array,
-                        TypedValue = ids,
-                    });
-                    await delete.ExecuteNonQueryAsync(hardCt);
+                        AddParameters(insert, batch);
+                        await insert.ExecuteNonQueryAsync(hardCt);
+                    }
+
+                    await using (var delete = new NpgsqlCommand(DeleteSql, conn, tx))
+                    {
+                        delete.Parameters.Add(new NpgsqlParameter<long[]>
+                        {
+                            NpgsqlDbType = NpgsqlDbType.Bigint | NpgsqlDbType.Array,
+                            TypedValue = ids,
+                        });
+                        await delete.ExecuteNonQueryAsync(hardCt);
+                    }
                 }
 
                 var commitSw = System.Diagnostics.Stopwatch.StartNew();
