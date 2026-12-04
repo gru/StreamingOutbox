@@ -8,6 +8,8 @@
 - `CdcOutbox:Replication:Binary` — дефолт `false`. Бинарный формат значений pgoutput (PostgreSQL 14+): `bytea` идёт сырыми байтами без hex-надбавки. На производительность не влияет — выбор вопрос надёжности декодирования; переключение между рестартами безопасно.
 - `CdcOutbox:Storage:Schema` — дефолт `outbox`. Схема outbox-таблицы.
 - `CdcOutbox:Storage:Table` — дефолт `messages`. Имя outbox-таблицы.
+- `CdcOutbox:Storage:Mode` — дефолт `Table`. Режим источника событий: `Table` (штатная таблица `outbox.messages`) или `WalMessages` (прямые логические WAL-сообщения `pg_logical_emit_message`, бинарный формат `OBX` v1, пустая publication `outbox_wal_publication`).
+- `CdcOutbox:Storage:WalMessagePrefix` — дефолт `outbox`. Префикс сообщений `pg_logical_emit_message` для режима `WalMessages` (сообщения с чужим префиксом безопасно пропускаются).
 
 ## Kafka — подключение
 
