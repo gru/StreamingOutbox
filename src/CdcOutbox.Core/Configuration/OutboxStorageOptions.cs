@@ -23,4 +23,14 @@ public class OutboxStorageOptions
     /// </summary>
     [Required(ErrorMessage = "CdcOutbox:Storage:Table не задана.")]
     public string Table { get; set; } = "messages";
+
+    /// <summary>
+    /// Режим источника событий: штатная таблица или прямые WAL-сообщения (pg_logical_emit_message).
+    /// </summary>
+    public OutboxStorageMode Mode { get; set; } = OutboxStorageMode.Table;
+
+    /// <summary>
+    /// Префикс сообщений pg_logical_emit_message, принадлежащих данному outbox-потоку.
+    /// </summary>
+    public string WalMessagePrefix { get; set; } = "outbox";
 }

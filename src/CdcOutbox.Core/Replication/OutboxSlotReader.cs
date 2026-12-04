@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Threading.Channels;
 using CdcOutbox.Core.Configuration;
 using CdcOutbox.Core.Metrics;
@@ -29,6 +30,8 @@ public sealed class OutboxSlotReader(
     private readonly string _slotName = replicationOptions.Value.SlotName;
     private readonly string _publicationName = replicationOptions.Value.PublicationName;
     private readonly bool _binary = replicationOptions.Value.Binary;
+    private readonly bool _usesWalMessages = storageOptions.Value.Mode == OutboxStorageMode.WalMessages;
+    private readonly string _walMessagePrefix = storageOptions.Value.WalMessagePrefix.Trim();
     private readonly string _schema = NormalizeIdentifier(storageOptions.Value.Schema);
     private readonly string _table = NormalizeIdentifier(storageOptions.Value.Table);
     private readonly TimeSpan _flushInterval = TimeSpan.FromSeconds(processorOptions.Value.CheckpointIntervalSeconds);
@@ -43,7 +46,11 @@ public sealed class OutboxSlotReader(
         await connection.Open(cancellationToken);
 
         var slot = new PgOutputReplicationSlot(_slotName);
-        var options = new PgOutputReplicationOptions(_publicationName, PgOutputProtocolVersion.V1, binary: _binary ? true : null);
+        var options = new PgOutputReplicationOptions(
+            _publicationName,
+            PgOutputProtocolVersion.V1,
+            binary: _binary ? true : null,
+            messages: _usesWalMessages ? true : null);
 
         // отдельный CancellationToken для graceful остановки репликации с flush чекпоинтов в kafka
         using var streamCts = new CancellationTokenSource();
@@ -102,6 +109,9 @@ public sealed class OutboxSlotReader(
                 {
                     case InsertMessage insert:
                         await TryReadInsertAsync(insert, plans, warnedRelations, transactionMessages, cancellationToken);
+                        break;
+                    case LogicalDecodingMessage logical:
+                        await TryReadLogicalMessageAsync(logical, transactionMessages, cancellationToken);
                         break;
                     case BeginMessage:
                         // новая транзакция: её сообщения буферизуются до Commit
@@ -502,6 +512,46 @@ public sealed class OutboxSlotReader(
         // вычитываем, иначе его байты сломают разбор следующих сообщений
         await foreach (var _ in tuple.WithCancellation(cancellationToken))
         {
+        }
+    }
+
+    private async Task TryReadLogicalMessageAsync(
+        LogicalDecodingMessage logical,
+        List<OutboxMessage> transactionMessages,
+        CancellationToken cancellationToken)
+    {
+        var shouldDecode = _usesWalMessages
+            && logical.Flags == 1
+            && string.Equals(logical.Prefix, _walMessagePrefix, StringComparison.Ordinal);
+
+        // данные LogicalDecodingMessage всегда необходимо полностью вычитать из стрима Npgsql,
+        // иначе непрочитанные байты сломают разбор последующих сообщений протокола репликации
+        var stream = logical.Data;
+        var length = checked((int)(stream.Length - stream.Position));
+        if (length == 0)
+        {
+            if (shouldDecode)
+            {
+                WalOutboxFrameCodec.Decode(ReadOnlySpan<byte>.Empty, transactionMessages);
+            }
+
+            return;
+        }
+
+        var buffer = ArrayPool<byte>.Shared.Rent(length);
+        try
+        {
+            var memory = buffer.AsMemory(0, length);
+            await stream.ReadExactlyAsync(memory, cancellationToken);
+
+            if (shouldDecode)
+            {
+                WalOutboxFrameCodec.Decode(memory.Span, transactionMessages);
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
         }
     }
 
