@@ -1,0 +1,196 @@
+using System.Buffers.Binary;
+using System.Text;
+using CdcOutbox.Core;
+using CdcOutbox.Core.Configuration;
+using CdcOutbox.Core.Replication;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+using Shouldly;
+using Xunit;
+
+namespace CdcOutbox.UnitTests;
+
+public sealed class WalOutboxFrameCodecTests
+{
+    [Fact]
+    public void EncodeDecode_SingleMessageWithAllFields_RoundTripsExactHeaderAndPayload()
+    {
+        var createdAt = new DateTime(2026, 11, 24, 15, 30, 45, 123, DateTimeKind.Utc).AddTicks(4560);
+        var original = new OutboxMessage
+        {
+            Id = 42_000_000_123L,
+            Topic = "payments.events",
+            Key = Encoding.UTF8.GetBytes("order-99"),
+            Body = Encoding.UTF8.GetBytes("{\"amount\":1500,\"currency\":\"RUB\",\"note\":\"привет\"}"),
+            Headers = "{\"traceId\":\"abc-123\"}",
+            Partition = 7,
+            ProducerKey = "payments-primary",
+            CreatedAt = createdAt,
+        };
+
+        var frame = WalOutboxFrameCodec.Encode([original]);
+
+        frame[0].ShouldBe((byte)'O');
+        frame[1].ShouldBe((byte)'B');
+        frame[2].ShouldBe((byte)'X');
+        frame[3].ShouldBe(WalOutboxFrameCodec.FormatVersion);
+        BinaryPrimitives.ReadInt32BigEndian(frame.AsSpan(4, 4)).ShouldBe(1);
+
+        var decoded = new List<OutboxMessage>();
+        var count = WalOutboxFrameCodec.Decode(frame, decoded);
+
+        count.ShouldBe(1);
+        var actual = decoded.Single();
+        actual.Id.ShouldBe(original.Id);
+        actual.Topic.ShouldBe(original.Topic);
+        actual.Key.ShouldBe(original.Key);
+        actual.Body.ShouldBe(original.Body);
+        actual.Headers.ShouldBe(original.Headers);
+        actual.Partition.ShouldBe(7);
+        actual.ProducerKey.ShouldBe("payments-primary");
+        actual.CreatedAt.ShouldBe(createdAt);
+        actual.CreatedAt.Kind.ShouldBe(DateTimeKind.Utc);
+    }
+
+    [Fact]
+    public void EncodeDecode_BatchSuperFrame_PreservesOrderOptionalFieldsAndEmptyPayloads()
+    {
+        var messages = new[]
+        {
+            new OutboxMessage
+            {
+                Id = 1,
+                Topic = "t1",
+                Key = Array.Empty<byte>(),
+                Body = Array.Empty<byte>(),
+                Headers = "{}",
+                Partition = null,
+                ProducerKey = null,
+                CreatedAt = new DateTime(2026, 11, 24, 10, 0, 0, DateTimeKind.Utc),
+            },
+            new OutboxMessage
+            {
+                Id = 2,
+                Topic = "t2",
+                Key = [1, 2, 3],
+                Body = [4, 5, 6, 7],
+                Headers = "{\"k\":\"v\"}",
+                Partition = 0,
+                ProducerKey = null,
+                CreatedAt = new DateTime(2026, 11, 24, 10, 0, 1, DateTimeKind.Utc),
+            },
+            new OutboxMessage
+            {
+                Id = 3,
+                Topic = "t3",
+                Key = Encoding.UTF8.GetBytes("k3"),
+                Body = Encoding.UTF8.GetBytes("b3"),
+                Headers = "{}",
+                Partition = null,
+                ProducerKey = "p3",
+                CreatedAt = new DateTime(2026, 11, 24, 10, 0, 2, DateTimeKind.Utc),
+            },
+        };
+
+        var frame = WalOutboxFrameCodec.Encode(messages);
+        var decoded = new List<OutboxMessage>();
+
+        var count = WalOutboxFrameCodec.Decode(frame, decoded);
+
+        count.ShouldBe(3);
+        decoded.Select(m => m.Id).ShouldBe([1L, 2L, 3L]);
+        decoded[0].Key.ShouldBeEmpty();
+        decoded[0].Body.ShouldBeEmpty();
+        decoded[0].Partition.ShouldBeNull();
+        decoded[0].ProducerKey.ShouldBeNull();
+        decoded[1].Partition.ShouldBe(0);
+        decoded[1].ProducerKey.ShouldBeNull();
+        decoded[2].Partition.ShouldBeNull();
+        decoded[2].ProducerKey.ShouldBe("p3");
+    }
+
+    [Fact]
+    public void Decode_UnsupportedVersionByte_ThrowsFormatException()
+    {
+        var frame = WalOutboxFrameCodec.Encode([CreateSampleMessage()]);
+        frame[3] = 2;
+
+        var exception = Should.Throw<FormatException>(() => WalOutboxFrameCodec.Decode(frame, []));
+        exception.Message.ShouldContain("версия");
+    }
+
+    [Fact]
+    public void Decode_InvalidMagicTruncatedOrTrailingBytes_ThrowsFormatException()
+    {
+        var valid = WalOutboxFrameCodec.Encode([CreateSampleMessage()]);
+
+        var wrongMagic = valid.ToArray();
+        wrongMagic[0] = (byte)'X';
+        Should.Throw<FormatException>(() => WalOutboxFrameCodec.Decode(wrongMagic, []));
+
+        var truncated = valid[..^3];
+        Should.Throw<FormatException>(() => WalOutboxFrameCodec.Decode(truncated, []));
+
+        var withTrailing = valid.Concat(new byte[] { 0xFF }).ToArray();
+        Should.Throw<FormatException>(() => WalOutboxFrameCodec.Decode(withTrailing, []));
+
+        var zeroCount = valid.ToArray();
+        BinaryPrimitives.WriteInt32BigEndian(zeroCount.AsSpan(4, 4), 0);
+        Should.Throw<FormatException>(() => WalOutboxFrameCodec.Decode(zeroCount, []));
+    }
+
+    [Fact]
+    public void PublicationVerifier_WalMessagesMode_AllowsEmptyPublicationAndRejectsMissing()
+    {
+        var emptyExisting = new PublicationState(
+            Exists: true,
+            PublishesInserts: false,
+            PublishesUpdates: false,
+            PublishesDeletes: false,
+            PublishesTruncates: false,
+            ContainsOutboxTable: false);
+
+        PublicationVerifier.FindPublicationIssue(
+                emptyExisting, "outbox_wal_publication", "outbox", "messages", OutboxStorageMode.WalMessages)
+            .ShouldBeNull();
+
+        var missing = emptyExisting with { Exists = false };
+        PublicationVerifier.FindPublicationIssue(
+                missing, "outbox_wal_publication", "outbox", "messages", OutboxStorageMode.WalMessages)
+            .ShouldNotBeNull();
+    }
+
+    [Fact]
+    public void AddCdcOutbox_WalMessagesWithBlankPrefix_FailsOptionsValidation()
+    {
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["CdcOutbox:Postgres:ConnectionString"] = "Host=localhost;Database=outbox;Username=sys_replication",
+                ["CdcOutbox:Replication:SlotName"] = "outbox_slot",
+                ["CdcOutbox:Replication:PublicationName"] = "outbox_wal_publication",
+                ["CdcOutbox:Kafka:BootstrapServers"] = "localhost:9092",
+                ["CdcOutbox:Storage:Mode"] = nameof(OutboxStorageMode.WalMessages),
+                ["CdcOutbox:Storage:WalMessagePrefix"] = "   ",
+            })
+            .Build();
+
+        var services = new ServiceCollection();
+        services.AddCdcOutbox(config);
+        using var provider = services.BuildServiceProvider();
+
+        Should.Throw<OptionsValidationException>(() => _ = provider.GetRequiredService<IOptions<OutboxStorageOptions>>().Value);
+    }
+
+    private static OutboxMessage CreateSampleMessage() =>
+        new()
+        {
+            Id = 10,
+            Topic = "orders.events",
+            Key = Encoding.UTF8.GetBytes("k"),
+            Body = Encoding.UTF8.GetBytes("body"),
+            Headers = "{}",
+            CreatedAt = new DateTime(2026, 11, 24, 12, 0, 0, DateTimeKind.Utc),
+        };
+}

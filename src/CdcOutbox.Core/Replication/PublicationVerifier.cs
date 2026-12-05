@@ -30,10 +30,20 @@ public sealed class PublicationVerifier(
         await connection.OpenAsync(cancellationToken);
 
         var state = await ReadStateAsync(connection, cancellationToken);
-        var issue = FindPublicationIssue(state, _replication.PublicationName, _storage.Schema, _storage.Table);
+        var issue = FindPublicationIssue(
+            state, _replication.PublicationName, _storage.Schema, _storage.Table, _storage.Mode);
         if (issue is not null)
         {
             throw new StartupCheckException(issue);
+        }
+
+        if (_storage.Mode == OutboxStorageMode.WalMessages)
+        {
+            logger.LogInformation(
+                "Publication '{PublicationName}' проверена для режима WalMessages (префикс '{Prefix}').",
+                _replication.PublicationName,
+                _storage.WalMessagePrefix);
+            return;
         }
 
         var warning = FindExtraOperationsWarning(state, _replication.PublicationName);
@@ -60,11 +70,35 @@ public sealed class PublicationVerifier(
         PublicationState state,
         string publicationName,
         string schemaName,
-        string tableName)
+        string tableName) =>
+        FindPublicationIssue(state, publicationName, schemaName, tableName, OutboxStorageMode.Table);
+
+    /// <summary>
+    /// Возвращает описание проблемы несоответствия publication выбранному режиму хранения.
+    /// </summary>
+    /// <param name="state">Снимок каталогов pg_publication*.</param>
+    /// <param name="publicationName">Ожидаемое имя publication.</param>
+    /// <param name="schemaName">Схема outbox-таблицы.</param>
+    /// <param name="tableName">Имя outbox-таблицы.</param>
+    /// <param name="mode">Режим источника событий.</param>
+    /// <returns>Описание проблемы; null, если publication пригодна.</returns>
+    public static string? FindPublicationIssue(
+        PublicationState state,
+        string publicationName,
+        string schemaName,
+        string tableName,
+        OutboxStorageMode mode)
     {
         if (!state.Exists)
         {
-            return $"Publication '{publicationName}' не найдена: создай publication с publish='insert' и таблицей {schemaName}.{tableName}.";
+            return mode == OutboxStorageMode.WalMessages
+                ? $"Publication '{publicationName}' не найдена: создай пустую publication (CREATE PUBLICATION {publicationName})."
+                : $"Publication '{publicationName}' не найдена: создай publication с publish='insert' и таблицей {schemaName}.{tableName}.";
+        }
+
+        if (mode == OutboxStorageMode.WalMessages)
+        {
+            return null;
         }
 
         if (!state.PublishesInserts)

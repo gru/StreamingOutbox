@@ -54,6 +54,16 @@ public sealed record LoadProfile
     public bool RunUntilStopped { get; init; }
 
     /// <summary>
+    /// Режим записи батчей в PostgreSQL.
+    /// </summary>
+    public WriterWriteMode WriteMode { get; init; } = WriterWriteMode.InsertDelete;
+
+    /// <summary>
+    /// Префикс WAL-сообщений для режима WalEmit.
+    /// </summary>
+    public string WalMessagePrefix { get; init; } = "outbox";
+
+    /// <summary>
     /// Сливает запрос с дефолтами конфигурации и валидирует; null + errors — некорректная комбинация.
     /// </summary>
     public static LoadProfile? Resolve(WriterOptions options, RunSpec? request, List<string> errors)
@@ -71,6 +81,10 @@ public sealed record LoadProfile
             TotalPayloadBytes = r?.TotalPayloadBytes ?? d.TotalPayloadBytes,
             DurationSeconds = r?.DurationSeconds ?? d.DurationSeconds,
             RunUntilStopped = r?.RunUntilStopped ?? d.RunUntilStopped,
+            WriteMode = r?.WriteMode ?? d.WriteMode,
+            WalMessagePrefix = string.IsNullOrWhiteSpace(r?.WalMessagePrefix)
+                ? d.WalMessagePrefix
+                : r.WalMessagePrefix.Trim(),
         };
 
         if (profile.MessageSizeBytes is < 1 or > 10_000_000)
@@ -87,6 +101,8 @@ public sealed record LoadProfile
             errors.Add($"totalMessages должен быть >= 1, получено {profile.TotalMessages}");
         if (profile.TotalPayloadBytes is < 1)
             errors.Add($"totalPayloadBytes должен быть >= 1, получено {profile.TotalPayloadBytes}");
+        if (profile.WriteMode == WriterWriteMode.WalEmit && string.IsNullOrWhiteSpace(profile.WalMessagePrefix))
+            errors.Add("walMessagePrefix не может быть пустым для режима WalEmit");
 
         if (!profile.RunUntilStopped &&
             profile.TotalMessages is null &&

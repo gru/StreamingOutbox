@@ -1,3 +1,5 @@
+using Writer.Configuration;
+
 namespace Writer.Contracts;
 
 /// <summary>
@@ -51,4 +53,14 @@ public sealed class RunSpec
     /// Сообщений в одном батче [1..5000] (одна транзакция INSERT+DELETE).
     /// </summary>
     public int? BatchSize { get; set; }
+
+    /// <summary>
+    /// Режим записи батчей; null — взять дефолт из конфигурации.
+    /// </summary>
+    public WriterWriteMode? WriteMode { get; set; }
+
+    /// <summary>
+    /// Префикс сообщений pg_logical_emit_message для режима WalEmit; null — взять дефолт из конфигурации.
+    /// </summary>
+    public string? WalMessagePrefix { get; set; }
 }
