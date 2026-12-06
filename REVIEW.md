@@ -42,11 +42,10 @@
 
 ## 5. Жизненный цикл старта
 
-Порядок: `IOutboxStartupChecks` → `OutboxStartupChecks` → `OutboxSlotProvisioner` → `PublicationVerifier` + `CheckpointTopicVerifier` → `CheckpointReconciler` → `RecoveryPlanner`.
+Порядок: `IOutboxStartupChecks` → `OutboxStartupChecks` → `OutboxSlotProvisioner` → `PublicationVerifier` + `CheckpointTopicVerifier` → `CheckpointReconciler`.
 
 - `src/CdcOutbox.Core/Processing/OutboxStartupChecks.cs` — порядок в `RunAllAsync` (выполняет только лидер): верификация topic → чтение checkpoint → согласование **до** создания слота → предохранитель `pg_is_in_recovery` → идемпотентное обеспечение слота → publication.
 - `src/CdcOutbox.Core/Replication/OutboxSlotProvisioner.cs` — создание (pgoutput, failover=true) vs существующий (плагин жёстко, failover → WARN); гонка параллельного создания 42710 → перевалидация.
 - `src/CdcOutbox.Core/Replication/PublicationVerifier.cs` + `src/CdcOutbox.Core/Kafka/CheckpointTopicVerifier.cs` — pubinsert и вхождение outbox-таблицы; наличие topic по имени.
 - `src/CdcOutbox.Core/Processing/CheckpointReconciler.cs` — «пересоздание запрещено», пустой `confirmed_flush`, опережение checkpoint'ом → WARN и продолжение.
-- `src/CdcOutbox.Core/Processing/RecoveryPlanner.cs` + `RecoveryDecision.cs` — NotNeeded / AdoptSlotPosition / CreateSlot / Reject.
 - Терминальные расхождения → `StartupCheckException` → остановка хоста — пройти каждый путь.

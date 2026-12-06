@@ -51,9 +51,8 @@
 #   load <total> [size] [rate]   нагрузочный прогон Writer с ожиданием завершения
 #   verdict [runId]              вердикт валидатора (по умолчанию — последний прогон)
 #
-# Приёмочные харнессы (STRUCTURE.md «Скрипты и харнессы»):
+# Приёмочный харнесс (STRUCTURE.md «Скрипты и харнессы»):
 #   scripts/test/integration-delivery.sh   доставка end-to-end + отказы
-#   scripts/test/upgrade-rehearsal.sh      репетиция dump/restore-обновления PG
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

@@ -16,7 +16,6 @@ public sealed class LeadershipArbiter(
     LeadershipCoordinator coordinator,
     IOptions<KafkaOptions> kafkaOptions,
     IOptions<ReplicationOptions> replicationOptions,
-    IOptions<CdcOutboxOptions> cdcOutboxOptions,
     OutboxMetrics metrics,
     ILogger<LeadershipArbiter> logger) : BackgroundService
 {
@@ -30,7 +29,6 @@ public sealed class LeadershipArbiter(
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         metrics.SetActive(false);
-        metrics.SetRecoveryMode(cdcOutboxOptions.Value.RecoveryMode);
 
         using var consumer = BuildControlConsumer(stoppingToken);
         consumer.Subscribe(_kafka.CheckpointTopic);

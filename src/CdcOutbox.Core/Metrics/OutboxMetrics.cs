@@ -22,7 +22,6 @@ public sealed class OutboxMetrics
     private readonly Counter _checkpointSkips;
     private readonly Counter _slotReconnects;
     private readonly Counter _failovers;
-    private readonly Gauge _recoveryMode;
 
     /// <summary>
     /// Метрики на переданном реестре (в сервисе — DefaultRegistry, экспортируемый /metrics).
@@ -111,11 +110,6 @@ public sealed class OutboxMetrics
             "outbox_failovers_total",
             "Количество получений лидерства в consumer group cdc-checkpoints (арбитраж Active-Passive): первое избрание = 1, каждая смена лидера в пользу экземпляра +1; перезапуск процесса обнуляет (счётчик в памяти).",
             new CounterConfiguration { LabelNames = new[] { "slot" } });
-
-        _recoveryMode = factory.CreateGauge(
-            "outbox_recovery_mode",
-            "Recovery Mode: 1 — процесс запущен с аварийным восстановлением (переписывание checkpoint по позиции слота), 0 — обычный режим.",
-            new GaugeConfiguration { LabelNames = new[] { "slot" } });
     }
 
     /// <summary>
@@ -242,14 +236,5 @@ public sealed class OutboxMetrics
     public void RegisterFailover()
     {
         _failovers.WithLabels(_slotName).Inc();
-    }
-
-    /// <summary>
-    /// Отметить, что процесс запущен в Recovery Mode (1) или в обычном режиме (0).
-    /// </summary>
-    /// <param name="enabled">Признак recovery-режима.</param>
-    public void SetRecoveryMode(bool enabled)
-    {
-        _recoveryMode.WithLabels(_slotName).Set(enabled ? 1 : 0);
     }
 }

@@ -146,29 +146,4 @@ public sealed class OutboxMetricsTests
         text.ShouldContain("# HELP outbox_failovers_total");
         text.ShouldContain("outbox_failovers_total{slot=\"it_slot\"} 2");
     }
-
-    [Fact]
-    public async Task SetRecoveryMode_ExportsSlotLabel()
-    {
-        var registry = new CollectorRegistry();
-        var metrics = new OutboxMetrics(registry, slotName: "it_slot");
-
-        metrics.SetRecoveryMode(true);
-
-        var text = await MetricsExport.ExportAsync(registry);
-        text.ShouldContain("# HELP outbox_recovery_mode");
-        text.ShouldContain("outbox_recovery_mode{slot=\"it_slot\"} 1");
-    }
-
-    [Fact]
-    public async Task SetRecoveryMode_False_ExportsZero()
-    {
-        var registry = new CollectorRegistry();
-        var metrics = new OutboxMetrics(registry, slotName: "it_slot");
-
-        metrics.SetRecoveryMode(false);
-
-        var text = await MetricsExport.ExportAsync(registry);
-        text.ShouldContain("outbox_recovery_mode{slot=\"it_slot\"} 0");
-    }
 }

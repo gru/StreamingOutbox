@@ -15,10 +15,6 @@ public static class CdcOutboxServiceCollectionExtensions
 {
     public static IServiceCollection AddCdcOutbox(this IServiceCollection services, IConfiguration configuration)
     {
-        services.AddOptions<CdcOutboxOptions>()
-            .Bind(configuration.GetSection(CdcOutboxOptions.ConfigurationSection))
-            .ValidateOnStart();
-
         services.AddOptions<PostgresOptions>()
             .Bind(configuration.GetSection(PostgresOptions.ConfigurationSection))
             .ValidateDataAnnotations()

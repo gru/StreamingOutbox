@@ -39,7 +39,6 @@ Writer и KafkaValidator — самостоятельные сервисы те�
 | `scripts/lint.sh` | проверка стиля: `dotnet format --verify-no-changes` в sdk-контейнере |
 | `scripts/init/apply-bootstrap.sh` | пересборка `synchronized_standby_slots` на текущем primary (после каждой смены лидера) |
 | `scripts/test/integration-delivery.sh` | приёмочный харнесс доставки end-to-end: запись → вердикт → рестарт в середине прогона → отказы PG/Kafka → фаза Active-Passive при поднятой паре |
-| `scripts/test/upgrade-rehearsal.sh` | приёмочный харнесс репетиции обновления PostgreSQL по пути dump/restore (разрушительный для БД outbox) |
 | `scripts/reset/wipe.sh` | полный сброс стенда: контейнеры, сети, volumes только этого compose-проекта |
 
 ## Стенд
@@ -62,15 +61,6 @@ curl -s localhost:18084/health                         # cdc-outbox-1; /ready �
 docker compose --profile redundancy up -d --no-deps cdc-outbox-2
 # + вернуть таргет cdc-outbox-2:8080 в infrastructure/prometheus/prometheus.yml
 # + docker compose restart prometheus (bind-mount одиночного файла — рестарт обязателен)
-```
-
-Recovery Mode на стенде (сброс позиции для чистых замеров / восстановление после утраты слота; семантика — README «Recovery Mode»):
-
-```bash
-docker compose stop cdc-outbox-1
-docker compose exec -T pg1 psql -h haproxy -U postgres -d outbox -tAc "SELECT pg_drop_replication_slot('outbox_slot')"
-CDCOUTBOX__RECOVERYMODE=true docker compose up -d --no-deps cdc-outbox-1   # WARN «Recovery Mode: checkpoint X → Y»
-docker compose up -d --no-deps cdc-outbox-1                              # рестарт без флага
 ```
 
 Объекты БД (создаёт init-db идемпотентно): БД `outbox` — bootstrap-методом Patroni `bootstrap-with-appdb` (PG17 slotsync синхронизирует failover-слоты только БД из `dbname` primary_conninfo); схема/таблица/publication — README «PostgreSQL и Patroni»; failover-слот `outbox_slot` создаёт сам сервис при первом старте. Роли: `sys_writer` (CONNECT, USAGE схемы, INSERT/DELETE, колоночный SELECT(id), USAGE на identity-последовательность), `sys_replication` (README), `sys_monitor` — `pg_monitor` **WITH INHERIT TRUE** (грабля PG16+: опция inherit членства фиксируется в момент GRANT, позже `ALTER ROLE … INHERIT` её не обновляет — permission denied на каждом scrape).
