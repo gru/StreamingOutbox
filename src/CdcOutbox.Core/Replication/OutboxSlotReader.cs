@@ -36,8 +36,6 @@ public sealed class OutboxSlotReader(
     private readonly string _table = NormalizeIdentifier(storageOptions.Value.Table);
     private readonly TimeSpan _flushInterval = TimeSpan.FromSeconds(processorOptions.Value.CheckpointIntervalSeconds);
     private readonly TimeSpan _finalCheckpointWait = TimeSpan.FromSeconds(processorOptions.Value.FinalCheckpointWaitSeconds);
-    private readonly TimeSpan _idleTimeout = TimeSpan.FromSeconds(processorOptions.Value.IdleTimeoutSeconds);
-    private readonly IdleActivityTracker _idleTracker = new();
 
     /// <inheritdoc />
     public async Task ReadAsync(ChannelWriter<OutboxMessage> output, CancellationToken cancellationToken)
@@ -59,9 +57,6 @@ public sealed class OutboxSlotReader(
         // подтверждение позиции слота — параллельный цикл на этом же соединении
         using var flushCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var flushing = FlushCheckpointAsync(connection, flushCts.Token);
-
-        // idle-предупреждение — параллельный цикл, живёт со стримом и только логирует
-        var idling = IdleWarnLoopAsync(flushCts.Token);
 
         var plans = new Dictionary<uint, OutboxColumnPlan>();
         var warnedRelations = new HashSet<string>(StringComparer.Ordinal);
@@ -132,10 +127,9 @@ public sealed class OutboxSlotReader(
         finally
         {
             await flushCts.CancelAsync();
-            // сбой фоновых циклов (подтверждение позиции, idle-предупреждение) не должен
+            // сбой фонового цикла (подтверждение позиции) не должен
             // маскировать результат чтения, а позицию дошлёт следующая сессия
             await SwallowAsync(flushing);
-            await SwallowAsync(idling);
         }
     }
 
@@ -175,9 +169,6 @@ public sealed class OutboxSlotReader(
     {
         if (transactionMessages.Count > 0)
         {
-            // транзакция с outbox-сообщениями — активность потока (сброс таймера простоя)
-            _idleTracker.MarkActivity();
-
             // LSN конца транзакции известен только в Commit — штамп последнему сообщению
             transactionMessages[^1].TransactionEndLsn = (ulong)commit.TransactionEndLsn;
 
@@ -287,30 +278,6 @@ public sealed class OutboxSlotReader(
             }
 
             RefreshCheckpointMetrics();
-        }
-    }
-
-    // цикл idle-предупреждений: WARN, если поток без новых сообщений дольше таймаута
-    private async Task IdleWarnLoopAsync(CancellationToken cancellationToken)
-    {
-        while (!cancellationToken.IsCancellationRequested)
-        {
-            try
-            {
-                await Task.Delay(TimeSpan.FromSeconds(1), cancellationToken);
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-
-            if (_idleTracker.TryBeginWarning(_idleTimeout) is { } idle)
-            {
-                logger.LogWarning(
-                    "Простой потока {IdleSeconds:N0} с (порог {IdleTimeoutSeconds:N0} с): новые outbox-сообщения не поступают, слот не подтверждается — WAL может накапливаться. Проверь запись в outbox.",
-                    idle.TotalSeconds,
-                    _idleTimeout.TotalSeconds);
-            }
         }
     }
 

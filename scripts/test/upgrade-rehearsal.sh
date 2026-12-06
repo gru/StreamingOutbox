@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # upgrade-rehearsal.sh — репетиция обновления PostgreSQL по пути dump/restore
 # (порядок обновления — AGENTS.md «Порядок обновления PostgreSQL»). Сценарий «большого апгрейда»:
-# тишина (idle-предупреждение + нулевой checkpoint lag) -> stop cdc-outbox-1 ->
+# тишина (нулевой checkpoint lag) -> stop cdc-outbox-1 ->
 # dump БД outbox -> «новый кластер» (DROP/CREATE DATABASE + restore; слот
 # исчезает вместе со старой БД — допущение пути dump/restore) -> apply-bootstrap
 # (CONNECT-гранты ролей в plain pg_dump не входят) -> recovery-старт
@@ -204,22 +204,7 @@ curl -s -m 5 -o /tmp/upgr-run0.json "${VBASE}/api/validation/runs/${RUN0}" 2>/de
 RUN0_RECORDS=$(jfield /tmp/upgr-run0.json 'd["records"]')
 
 # =========================================================================
-section "T1. Тишина: idle-предупреждение и нулевой checkpoint lag"
-
-WARN0=$(docker compose logs cdc-outbox-1 2>/dev/null | grep -cF 'Простой потока' || true)
-i=0
-warn_seen=0
-while [ "${i}" -lt 24 ]; do
-  WARN1=$(docker compose logs cdc-outbox-1 2>/dev/null | grep -cF 'Простой потока' || true)
-  if [ "${WARN1:-0}" -gt "${WARN0:-0}" ]; then warn_seen=1; break; fi
-  sleep 5
-  i=$((i + 1))
-done
-if [ "${warn_seen}" = "1" ]; then
-  ok "T1: idle-предупреждение появилось (порог 30с, каденс интервала)"
-else
-  bad "T1: idle-предупреждение не появилось за 120с"
-fi
+section "T1. Тишина: нулевой checkpoint lag"
 
 lag=""
 i=0

@@ -31,12 +31,6 @@ public sealed class ProcessorOptions
     public int CheckpointIntervalSeconds { get; set; } = 5;
 
     /// <summary>
-    /// Порог простоя потока для предупреждения, с.
-    /// </summary>
-    [Range(1, int.MaxValue, ErrorMessage = "CdcOutbox:Processor:IdleTimeoutSeconds должен быть положительным.")]
-    public int IdleTimeoutSeconds { get; set; } = 30;
-
-    /// <summary>
     /// Начальная пауза повторных попыток, с.
     /// </summary>
     [Range(1, int.MaxValue, ErrorMessage = "CdcOutbox:Processor:RetryDelaySeconds должен быть положительным.")]

@@ -44,7 +44,6 @@
 
 ## Процессор — устойчивость и остановка
 
-- `CdcOutbox:Processor:IdleTimeoutSeconds` — дефолт `30`. Порог простоя потока для предупреждения WARN (сигнал риска накопления WAL: без событий слот не подтверждается).
 - `CdcOutbox:Processor:RetryDelaySeconds` — дефолт `5`. База backoff восстановлений (чтение слота, публикация, checkpoint) и пауза повторной отправки после провала доставки, с.
 - `CdcOutbox:Processor:MaxRetryDelaySeconds` — дефолт `60`. Потолок backoff: пауза удваивается от базы до этого предела.
 - `CdcOutbox:Processor:BackoffResetSessionSeconds` — дефолт `30`. Сессия чтения, прожившая столько, считается стабильной и сбрасывает счётчик backoff.
