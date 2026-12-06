@@ -502,7 +502,12 @@ if [ -n "${RUN4C}" ]; then
   writer_results
   wr4c=$(wr 'd["writtenMessages"]')
   [ "$(wr 'd["state"]')" = "completed" ] && ok "T4c: state=completed" || bad "T4c: state=$(wr 'd["state"]')"
-  if ./scripts/stand.sh restore 2>&1 | sed 's/^/    /'; then
+  # восстановление адресно только брокеров: безаргументный restore поднимает
+  # все остановленные контейнеры, включая выключенный профилем redundancy
+  # cdc-outbox-2 (без его таргета Prometheus) — финальный check ляжет на 9/10
+  if ./scripts/stand.sh restore kafka1 2>&1 | sed 's/^/    /' \
+    && ./scripts/stand.sh restore kafka2 2>&1 | sed 's/^/    /' \
+    && ./scripts/stand.sh restore kafka3 2>&1 | sed 's/^/    /'; then
     ok "T4c: брокеры восстановлены"
   else
     bad "T4c: restore завершился ошибкой"

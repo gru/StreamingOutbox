@@ -22,10 +22,8 @@ public static class CdcOutboxServiceCollectionExtensions
         services.AddOptions<PostgresOptions>()
             .Bind(configuration.GetSection(PostgresOptions.ConfigurationSection))
             .ValidateDataAnnotations()
-            .Validate(
-                static options => PostgresOptions.FindConnectionIssue(options.ConnectionString) is null,
-                "CdcOutbox:Postgres:ConnectionString неполна или не разбирается Npgsql")
             .ValidateOnStart();
+        services.AddSingleton<IValidateOptions<PostgresOptions>, PostgresOptionsValidator>();
 
         services.AddOptions<ReplicationOptions>()
             .Bind(configuration.GetSection(ReplicationOptions.ConfigurationSection))

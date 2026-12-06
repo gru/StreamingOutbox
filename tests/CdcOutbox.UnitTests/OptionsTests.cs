@@ -197,6 +197,25 @@ public sealed class OptionsTests
     }
 
     [Fact]
+    public void Postgres_Validator_RejectsBrokenConnectionString()
+    {
+        var validator = new PostgresOptionsValidator();
+
+        validator.Validate(null, new PostgresOptions { ConnectionString = "Username=u;Database=d" }).Failed.ShouldBeTrue();
+        validator.Validate(null, new PostgresOptions { ConnectionString = "Host=h;Username=u;Database=d;Bogus=1" })
+            .Failed.ShouldBeTrue();
+    }
+
+    [Fact]
+    public void Postgres_Validator_ValidConnectionString_Succeeds()
+    {
+        var validator = new PostgresOptionsValidator();
+
+        validator.Validate(null, new PostgresOptions { ConnectionString = "Host=pg;Port=5433;Database=d;Username=u;Password=p" })
+            .Succeeded.ShouldBeTrue();
+    }
+
+    [Fact]
     public void Kafka_FindSecurityIssue_ValidCombinations_ReturnNull()
     {
         KafkaOptions.FindSecurityIssue(new KafkaOptions()).ShouldBeNull();
