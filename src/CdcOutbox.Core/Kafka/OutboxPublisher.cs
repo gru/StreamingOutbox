@@ -260,7 +260,8 @@ public sealed class OutboxPublisher(
                 metrics.RegisterSentMessage();
                 metrics.ObservePublishLatency(Stopwatch.GetElapsedTime(pending.StartedTicks).TotalSeconds);
                 metrics.ObserveMessageAge(AgeSeconds(pending.Message.CreatedAt, timeProvider.GetUtcNow().UtcDateTime));
-                if (pending.Message.TransactionEndLsn is { } transactionEndLsn
+                if (allDelivered
+                    && pending.Message.TransactionEndLsn is { } transactionEndLsn
                     && (deliveredLsn is null || transactionEndLsn > deliveredLsn))
                 {
                     deliveredLsn = transactionEndLsn;

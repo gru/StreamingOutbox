@@ -519,6 +519,166 @@ public sealed class OutboxPublisherTests
         text.ShouldNotContain("outbox_heartbeats_total{");
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Publish_FailureInMiddleBatch_WatermarkStopsAtDeliveredPrefix(bool channelCompleted)
+    {
+        var registry = new CollectorRegistry();
+        var metrics = new OutboxMetrics(registry, slotName: "it_slot");
+        var producer = new FakeProducer(CreateFailsAlways("2"));
+        var progress = new ReplicationProgress();
+        var logger = new RecordingLogger<OutboxPublisher>();
+        var channel = Channel.CreateBounded<OutboxMessage>(new BoundedChannelOptions(16));
+        await channel.Writer.WriteAsync(CreateMessage(id: 1, key: "1", transactionEndLsn: 0x100));
+        await channel.Writer.WriteAsync(CreateMessage(id: 2, key: "2", transactionEndLsn: 0x200));
+        await channel.Writer.WriteAsync(CreateMessage(id: 3, key: "3", transactionEndLsn: 0x300));
+        if (channelCompleted)
+        {
+            channel.Writer.Complete();
+        }
+
+        await StopAfterFirstDeliveryFailureAsync(
+            CreatePublisher(producer, metrics, logger: logger, progress: progress),
+            channel.Reader,
+            logger);
+
+        progress.DeliveredPosition.ShouldBe(0x100UL);
+        var checkpoint = producer.Produced.Single(entry => entry.Topic == "cdc-checkpoints");
+        CheckpointStore.DecodeValue(checkpoint.Message.Value, offset: 0).ShouldBe(0x100UL);
+        producer.TransactionCalls.ShouldContain("commit");
+        ProducedKeys(producer).Count(key => key == "1").ShouldBe(1);
+        ProducedKeys(producer).Count(key => key == "3").ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task Publish_FailureFirstInBatch_DoesNotMoveWatermark()
+    {
+        var registry = new CollectorRegistry();
+        var metrics = new OutboxMetrics(registry, slotName: "it_slot");
+        var producer = new FakeProducer(CreateFailsAlways("1"));
+        var progress = new ReplicationProgress();
+        var logger = new RecordingLogger<OutboxPublisher>();
+        var channel = Channel.CreateBounded<OutboxMessage>(new BoundedChannelOptions(16));
+        await channel.Writer.WriteAsync(CreateMessage(id: 1, key: "1", transactionEndLsn: 0x100));
+        await channel.Writer.WriteAsync(CreateMessage(id: 2, key: "2", transactionEndLsn: 0x200));
+        await channel.Writer.WriteAsync(CreateMessage(id: 3, key: "3", transactionEndLsn: 0x300));
+        channel.Writer.Complete();
+
+        await StopAfterFirstDeliveryFailureAsync(
+            CreatePublisher(producer, metrics, logger: logger, progress: progress),
+            channel.Reader,
+            logger);
+
+        progress.DeliveredPosition.ShouldBe(0UL);
+        producer.Produced.ShouldNotContain(entry => entry.Topic == "cdc-checkpoints");
+        producer.TransactionCalls.ShouldContain("commit");
+        ProducedKeys(producer).Count(key => key == "2").ShouldBe(1);
+        ProducedKeys(producer).Count(key => key == "3").ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task Publish_FailureLastInBatch_CheckpointAtLastDeliveredTransaction()
+    {
+        var registry = new CollectorRegistry();
+        var metrics = new OutboxMetrics(registry, slotName: "it_slot");
+        var producer = new FakeProducer(CreateFailsAlways("3"));
+        var progress = new ReplicationProgress();
+        var logger = new RecordingLogger<OutboxPublisher>();
+        var channel = Channel.CreateBounded<OutboxMessage>(new BoundedChannelOptions(16));
+        await channel.Writer.WriteAsync(CreateMessage(id: 1, key: "1", transactionEndLsn: 0x100));
+        await channel.Writer.WriteAsync(CreateMessage(id: 2, key: "2", transactionEndLsn: 0x200));
+        await channel.Writer.WriteAsync(CreateMessage(id: 3, key: "3", transactionEndLsn: 0x300));
+        channel.Writer.Complete();
+
+        await StopAfterFirstDeliveryFailureAsync(
+            CreatePublisher(producer, metrics, logger: logger, progress: progress),
+            channel.Reader,
+            logger);
+
+        progress.DeliveredPosition.ShouldBe(0x200UL);
+        var checkpoint = producer.Produced.Single(entry => entry.Topic == "cdc-checkpoints");
+        CheckpointStore.DecodeValue(checkpoint.Message.Value, offset: 0).ShouldBe(0x200UL);
+        ProducedKeys(producer).Count(key => key == "1").ShouldBe(1);
+        ProducedKeys(producer).Count(key => key == "2").ShouldBe(1);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Publish_FailureInsideSourceTransaction_PositionWaitsForFollowingMessageOrHeartbeat(bool followerIsHeartbeat)
+    {
+        var registry = new CollectorRegistry();
+        var metrics = new OutboxMetrics(registry, slotName: "it_slot");
+        var progress = new ReplicationProgress();
+        var commits = 0;
+        var positionAfterRetry = ulong.MaxValue;
+        var producer = new FakeProducer(CreateFailsFirstAttempt("2"))
+        {
+            OnCommit = () =>
+            {
+                if (Interlocked.Increment(ref commits) == 2)
+                {
+                    positionAfterRetry = progress.DeliveredPosition;
+                }
+
+                return null;
+            },
+        };
+        var channel = Channel.CreateBounded<OutboxMessage>(new BoundedChannelOptions(16));
+        await channel.Writer.WriteAsync(CreateMessage(id: 1, key: "1"));
+        await channel.Writer.WriteAsync(CreateMessage(id: 2, key: "2"));
+        await channel.Writer.WriteAsync(CreateMessage(id: 3, key: "3", transactionEndLsn: 0x100));
+        await channel.Writer.WriteAsync(CreateMessage(id: 4, key: "4", transactionEndLsn: 0x200));
+        await channel.Writer.WriteAsync(followerIsHeartbeat
+            ? CreateHeartbeat(transactionEndLsn: 0x300)
+            : CreateMessage(id: 5, key: "5", transactionEndLsn: 0x300));
+        channel.Writer.Complete();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        await CreatePublisher(producer, metrics, batchSize: 4, progress: progress)
+            .PublishAsync(channel.Reader, cts.Token);
+
+        positionAfterRetry.ShouldBe(0UL);
+        progress.DeliveredPosition.ShouldBe(0x300UL);
+        var checkpoint = producer.Produced.Single(entry => entry.Topic == "cdc-checkpoints");
+        CheckpointStore.DecodeValue(checkpoint.Message.Value, offset: 0).ShouldBe(0x300UL);
+    }
+
+    [Fact]
+    public async Task Publish_FailureInMiddleBatch_AfterRetrySucceedsPositionPassesRetriedMessage()
+    {
+        var registry = new CollectorRegistry();
+        var metrics = new OutboxMetrics(registry, slotName: "it_slot");
+        var producer = new FakeProducer(CreateFailsFirstAttempt("2"));
+        var progress = new ReplicationProgress();
+        var channel = Channel.CreateBounded<OutboxMessage>(new BoundedChannelOptions(16));
+        await channel.Writer.WriteAsync(CreateMessage(id: 1, key: "1", transactionEndLsn: 0x100));
+        await channel.Writer.WriteAsync(CreateMessage(id: 2, key: "2", transactionEndLsn: 0x200));
+        await channel.Writer.WriteAsync(CreateMessage(id: 3, key: "3", transactionEndLsn: 0x300));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        var publishing = CreatePublisher(producer, metrics, progress: progress)
+            .PublishAsync(channel.Reader, cts.Token);
+        var retried = await TestWait.WaitForAsync(
+            () => progress.DeliveredPosition >= 0x200UL,
+            TimeSpan.FromSeconds(10));
+
+        retried.ShouldBeTrue();
+        progress.DeliveredPosition.ShouldBe(0x200UL);
+
+        await channel.Writer.WriteAsync(CreateHeartbeat(transactionEndLsn: 0x400));
+        channel.Writer.Complete();
+        await publishing;
+
+        progress.DeliveredPosition.ShouldBe(0x400UL);
+        var checkpoints = producer.Produced
+            .Where(entry => entry.Topic == "cdc-checkpoints")
+            .Select(entry => CheckpointStore.DecodeValue(entry.Message.Value, offset: 0))
+            .ToList();
+        checkpoints.ShouldBe(new List<ulong> { 0x200UL, 0x400UL });
+    }
+
     private static Func<Message<byte[], byte[]>, int, Task<DeliveryResult<byte[], byte[]>>> CreateFailsFirstAttempt(string key)
     {
         var attempts = 0;
@@ -529,6 +689,36 @@ public sealed class OutboxPublisherTests
                         new Error(ErrorCode.MsgSizeTooLarge),
                         new DeliveryResult<byte[], byte[]>()))
                 : Task.FromResult(new DeliveryResult<byte[], byte[]>() { Status = PersistenceStatus.Persisted });
+    }
+
+    private static Func<Message<byte[], byte[]>, int, Task<DeliveryResult<byte[], byte[]>>> CreateFailsAlways(string key) =>
+        (message, _) => Encoding.UTF8.GetString(message.Key) == key
+            ? Task.FromException<DeliveryResult<byte[], byte[]>>(
+                new ProduceException<byte[], byte[]>(
+                    new Error(ErrorCode.MsgSizeTooLarge),
+                    new DeliveryResult<byte[], byte[]>()))
+            : Task.FromResult(new DeliveryResult<byte[], byte[]>() { Status = PersistenceStatus.Persisted });
+
+    private static List<string> ProducedKeys(FakeProducer producer) =>
+        producer.Produced
+            .Where(entry => entry.Topic == "orders.events")
+            .Select(entry => Encoding.UTF8.GetString(entry.Message.Key))
+            .ToList();
+
+    private static async Task StopAfterFirstDeliveryFailureAsync(
+        OutboxPublisher publisher,
+        ChannelReader<OutboxMessage> input,
+        RecordingLogger<OutboxPublisher> logger)
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var publishing = publisher.PublishAsync(input, cts.Token);
+        var failed = await TestWait.WaitForAsync(
+            () => logger.Entries.Any(entry => entry.Level == LogLevel.Error && entry.Message.Contains("Подтверждение доставки")),
+            TimeSpan.FromSeconds(10));
+
+        failed.ShouldBeTrue();
+        await cts.CancelAsync();
+        await SwallowAsync(publishing);
     }
 
     private static OutboxPublisher CreatePublisher(

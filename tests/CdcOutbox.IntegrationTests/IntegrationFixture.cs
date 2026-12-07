@@ -121,6 +121,16 @@ public sealed class IntegrationFixture : IDisposable
     public Task EmitOutboxMessagesAsync(string prefix, params OutboxMessage[] messages) =>
         ExecuteAsync("SELECT pg_logical_emit_message(true, $1, $2)", prefix, WalOutboxFrameCodec.Encode(messages));
 
+    public async Task<ulong> EmitOutboxMessagesAtAsync(string prefix, params OutboxMessage[] messages)
+    {
+        var lsn = await QueryAsync(
+            "SELECT pg_logical_emit_message(true, $1, $2)::text",
+            reader => LsnText.TryParse(reader.GetString(0))!.Value,
+            prefix,
+            WalOutboxFrameCodec.Encode(messages));
+        return lsn.Single();
+    }
+
     public OutboxSlotReader CreateReader(
         string publicationName,
         string prefix,
@@ -196,7 +206,11 @@ public sealed class IntegrationFixture : IDisposable
         throw new TimeoutException($"Топик '{topicName}' не получил лидеров партиций за 30 с после создания.");
     }
 
-    public List<ConsumeResult<byte[], byte[]>> ConsumeTopic(string topic, int expected, TimeSpan? idleWindow = null)
+    public List<ConsumeResult<byte[], byte[]>> ConsumeTopic(
+        string topic,
+        int expected,
+        TimeSpan? idleWindow = null,
+        int fetchMessageMaxBytes = 1_048_576)
     {
         var bootstrapServers = BuildOptions<KafkaOptions>(KafkaOptions.ConfigurationSection)
             .Value.BootstrapServers;
@@ -208,6 +222,7 @@ public sealed class IntegrationFixture : IDisposable
             EnableAutoCommit = false,
             // события публикуются транзакциями: читаем только зафиксированное
             IsolationLevel = IsolationLevel.ReadCommitted,
+            MessageMaxBytes = fetchMessageMaxBytes,
         }).Build();
         consumer.Subscribe(topic);
 
