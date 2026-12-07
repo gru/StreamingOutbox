@@ -15,37 +15,50 @@ namespace CdcOutbox.IntegrationTests;
 [Collection("integration")]
 public sealed class OutboxSlotReaderTests(IntegrationFixture fixture)
 {
+    private const string Prefix = "it_obx";
+
     [Fact]
-    public async Task Read_DecodesInsertsFromSlotWithoutConfirming()
+    public async Task Read_DecodesWalFramesFromSlotWithoutConfirming()
     {
-        var schema = await CreateOutboxSchemaAsync();
         var publicationName = IntegrationFixture.NewName();
-        await fixture.CreatePublicationAsync(publicationName, schema, new[] { "messages" });
+        await fixture.CreateEmptyPublicationAsync(publicationName);
         var slotName = IntegrationFixture.NewName();
         await fixture.CreateLogicalSlotAsync(slotName);
         var confirmedBefore = (await fixture.GetSlotsAsync(slotName)).Single().ConfirmedFlushLsn;
 
-        var (_, logger, channel, cts, reading) = StartReader(schema, publicationName, slotName);
+        var (_, logger, channel, cts, reading) = StartReader(publicationName, slotName);
         using var __ = cts;
 
-        var createdAt = new DateTime(2026, 10, 17, 6, 42, 11, 123, 456, DateTimeKind.Utc);
-        await fixture.InsertOutboxMessagesAsync(
-            schema,
-            new OutboxInsert("orders.events", [0x0a, 0x0b, 0x0c], [0xde, 0xad, 0xbe, 0xef], Partition: 7, ProducerKey: "cluster-b", CreatedAt: createdAt),
-            new OutboxInsert("orders.events", [0x01, 0x02], [0x03, 0x04], CreatedAt: createdAt),
-            new OutboxInsert("billing.events", [0x05], [0x06], CreatedAt: createdAt));
+        var createdAt = new DateTime(2026, 10, 17, 6, 42, 11, 123, 450, DateTimeKind.Utc);
+        await fixture.EmitOutboxMessagesAsync(
+            Prefix,
+            new OutboxMessage
+            {
+                Id = 11,
+                Topic = "orders.events",
+                Key = [0x0a, 0x0b, 0x0c],
+                Body = [0xde, 0xad, 0xbe, 0xef],
+                Headers = "{}",
+                Partition = 7,
+                ProducerKey = "cluster-b",
+                CreatedAt = createdAt,
+            },
+            IntegrationFixture.CreateMessage(12, "orders.events", [0x01, 0x02], [0x03, 0x04], createdAt),
+            IntegrationFixture.CreateMessage(13, "billing.events", [0x05], [0x06], createdAt));
 
         var messages = await ReadMessagesAsync(channel, 3, cts.Token);
         messages.Count.ShouldBe(3);
 
-        messages.ShouldAllBe(message => message.Id > 0);
+        messages.Select(message => message.Id).ShouldBe([11L, 12L, 13L]);
         messages.ShouldAllBe(message => message.Topic == "orders.events" || message.Topic == "billing.events");
-        var first = messages.Single(message => message.Topic == "orders.events" && message.Partition == 7);
-        first.Key.ShouldBe(new byte[] { 0x0a, 0x0b, 0x0c });
-        first.Body.ShouldBe(new byte[] { 0xde, 0xad, 0xbe, 0xef });
-        first.Headers.ShouldBe("{}");
-        first.ProducerKey.ShouldBe("cluster-b");
-        first.CreatedAt.ShouldBe(new DateTime(2026, 10, 17, 6, 42, 11, 123, 456, DateTimeKind.Utc));
+        var withOptionalFields = messages.Single(message => message.Partition == 7);
+        withOptionalFields.Key.ShouldBe(new byte[] { 0x0a, 0x0b, 0x0c });
+        withOptionalFields.Body.ShouldBe(new byte[] { 0xde, 0xad, 0xbe, 0xef });
+        withOptionalFields.Headers.ShouldBe("{}");
+        withOptionalFields.ProducerKey.ShouldBe("cluster-b");
+        withOptionalFields.CreatedAt.ShouldBe(createdAt);
+        messages[1].Partition.ShouldBeNull();
+        messages[1].ProducerKey.ShouldBeNull();
 
         messages.Take(2).ShouldAllBe(message => message.TransactionEndLsn == null);
         messages[^1].TransactionEndLsn.ShouldNotBeNull().ShouldBeGreaterThan(0UL);
@@ -62,115 +75,42 @@ public sealed class OutboxSlotReaderTests(IntegrationFixture fixture)
     }
 
     [Fact]
-    public async Task Read_BinarySession_DecodesSameInsertAsTextSession()
+    public async Task Read_SkipsForeignPrefixAndNonTransactionalMessages()
     {
-        var schema = await CreateOutboxSchemaAsync();
         var publicationName = IntegrationFixture.NewName();
-        await fixture.CreatePublicationAsync(publicationName, schema, new[] { "messages" });
-        // оба слота создаются до вставки: каждая сессия читает одну и ту же транзакцию независимо
-        var textSlot = IntegrationFixture.NewName();
-        var binarySlot = IntegrationFixture.NewName();
-        await fixture.CreateLogicalSlotAsync(textSlot);
-        await fixture.CreateLogicalSlotAsync(binarySlot);
-        var confirmedTextBefore = (await fixture.GetSlotsAsync(textSlot)).Single().ConfirmedFlushLsn;
-        var confirmedBinaryBefore = (await fixture.GetSlotsAsync(binarySlot)).Single().ConfirmedFlushLsn;
-
-        var createdAt = new DateTime(2026, 10, 17, 6, 42, 11, 123, 456, DateTimeKind.Utc);
-        await fixture.InsertOutboxMessagesAsync(
-            schema,
-            new OutboxInsert("orders.events", [0x0a, 0x0b, 0x0c], [0xde, 0xad, 0xbe, 0xef], Partition: 7, ProducerKey: "cluster-b", CreatedAt: createdAt),
-            new OutboxInsert("billing.events", [0x01], [0x02], CreatedAt: createdAt),
-            new OutboxInsert("orders.events", [0x05], [0x06], CreatedAt: createdAt));
-
-        var (_, textLogger, textChannel, textCts, textReading) = StartReader(schema, publicationName, textSlot);
-        using var _ = textCts;
-        var textMessages = await ReadMessagesAsync(textChannel, 3, textCts.Token);
-        await textCts.CancelAsync();
-        await Wait.SwallowAsync(textReading);
-
-        var (_, binaryLogger, binaryChannel, binaryCts, binaryReading) = StartReader(schema, publicationName, binarySlot, binary: true);
-        using var __ = binaryCts;
-        var binaryMessages = await ReadMessagesAsync(binaryChannel, 3, binaryCts.Token);
-        await binaryCts.CancelAsync();
-        await Wait.SwallowAsync(binaryReading);
-
-        binaryMessages.Count.ShouldBe(textMessages.Count);
-        for (var i = 0; i < textMessages.Count; i++)
-        {
-            var expected = textMessages[i];
-            var actual = binaryMessages[i];
-            actual.Id.ShouldBe(expected.Id);
-            actual.Topic.ShouldBe(expected.Topic);
-            actual.Key.ShouldBe(expected.Key);
-            actual.Body.ShouldBe(expected.Body);
-            actual.Headers.ShouldBe(expected.Headers);
-            actual.Partition.ShouldBe(expected.Partition);
-            actual.ProducerKey.ShouldBe(expected.ProducerKey);
-            // до микросекунд: обе сессии декодируют одно и то же значение created_at
-            actual.CreatedAt.ShouldBe(expected.CreatedAt);
-            actual.TransactionEndLsn.ShouldBe(expected.TransactionEndLsn);
-        }
-
-        textMessages[^1].TransactionEndLsn.ShouldNotBeNull();
-
-        var confirmedTextAfter = (await fixture.GetSlotsAsync(textSlot)).Single().ConfirmedFlushLsn;
-        confirmedTextAfter.ShouldBe(confirmedTextBefore);
-
-        var confirmedBinaryAfter = (await fixture.GetSlotsAsync(binarySlot)).Single().ConfirmedFlushLsn;
-        confirmedBinaryAfter.ShouldBe(confirmedBinaryBefore);
-
-        textLogger.Entries.ShouldNotContain(entry => entry.Level == LogLevel.Warning);
-        binaryLogger.Entries.ShouldNotContain(entry => entry.Level == LogLevel.Warning);
-    }
-
-    [Fact]
-    public async Task Read_IgnoresInsertsOfOtherTablesAndWarns()
-    {
-        var schema = await CreateOutboxSchemaAsync();
-        await fixture.CreateExtraTableAsync(schema, "notes");
-        var publicationName = IntegrationFixture.NewName();
-        await fixture.CreatePublicationAsync(publicationName, schema, new[] { "messages", "notes" });
+        await fixture.CreateEmptyPublicationAsync(publicationName);
         var slotName = IntegrationFixture.NewName();
         await fixture.CreateLogicalSlotAsync(slotName);
+        var confirmedBefore = (await fixture.GetSlotsAsync(slotName)).Single().ConfirmedFlushLsn;
 
-        var (_, logger, channel, cts, reading) = StartReader(schema, publicationName, slotName);
+        var (_, logger, channel, cts, reading) = StartReader(publicationName, slotName);
         using var __ = cts;
 
-        await fixture.ExecuteAsync($"INSERT INTO {schema}.notes VALUES (1, 'незапрашиваемая таблица')");
-        var warned = await Wait.UntilAsync(
-            () => logger.Entries.Any(entry =>
-                entry.Level == LogLevel.Warning && entry.Message.Contains(schema) && entry.Message.Contains("notes")),
-            TimeSpan.FromSeconds(10));
-        warned.ShouldBeTrue();
-        channel.Reader.TryRead(out _).ShouldBeFalse();
+        await fixture.ExecuteAsync("SELECT pg_logical_emit_message(true, $1, '\\xdeadbeef'::bytea)", IntegrationFixture.NewName());
+        await fixture.ExecuteAsync("SELECT pg_logical_emit_message(false, $1, '\\x010203'::bytea)", Prefix);
+        await fixture.ExecuteAsync("SELECT pg_logical_emit_message(false, $1, '\\x00ff'::bytea)", IntegrationFixture.NewName());
 
-        await fixture.ExecuteAsync($"INSERT INTO {schema}.notes VALUES (2, 'повторная чужая вставка')");
-        await fixture.InsertOutboxMessagesAsync(
-            schema,
-            new OutboxInsert("orders.events", [0x07], [0x08], CreatedAt: new DateTime(2026, 10, 17, 6, 42, 11, DateTimeKind.Utc)));
+        var createdAt = new DateTime(2026, 10, 17, 6, 42, 11, DateTimeKind.Utc);
+        await fixture.EmitOutboxMessagesAsync(
+            Prefix,
+            IntegrationFixture.CreateMessage(21, "orders.events", [0x07], [0x08], createdAt),
+            IntegrationFixture.CreateMessage(22, "orders.events", [0x09], [0x0a], createdAt));
 
-        var messages = await ReadMessagesAsync(channel, 1, cts.Token);
-        messages.ShouldHaveSingleItem().Key.ShouldBe(new byte[] { 0x07 });
+        var messages = await ReadMessagesAsync(channel, 2, cts.Token);
+        messages.Select(message => message.Id).ShouldBe([21L, 22L]);
 
         await cts.CancelAsync();
         await Wait.SwallowAsync(reading);
 
-        logger.Entries.Count(entry => entry.Level == LogLevel.Warning && entry.Message.Contains("notes")).ShouldBe(1);
-    }
+        var confirmedAfter = (await fixture.GetSlotsAsync(slotName)).Single().ConfirmedFlushLsn;
+        confirmedAfter.ShouldBe(confirmedBefore);
 
-    private async Task<string> CreateOutboxSchemaAsync()
-    {
-        var schema = IntegrationFixture.NewSchemaName();
-        await fixture.CreateSchemaAsync(schema);
-        await fixture.CreateOutboxMessagesTableAsync(schema);
-        return schema;
+        logger.Entries.ShouldNotContain(entry => entry.Level == LogLevel.Warning);
     }
 
     private (OutboxSlotReader Reader, RecordingLogger<OutboxSlotReader> Logger, Channel<OutboxMessage> Channel, CancellationTokenSource Cts, Task Reading) StartReader(
-        string schema,
         string publicationName,
-        string slotName,
-        bool binary = false)
+        string slotName)
     {
         var logger = new RecordingLogger<OutboxSlotReader>();
         var reader = new OutboxSlotReader(
@@ -178,12 +118,10 @@ public sealed class OutboxSlotReaderTests(IntegrationFixture fixture)
             fixture.BuildOptions<ReplicationOptions>(
                 ReplicationOptions.ConfigurationSection,
                 (ReplicationOptions.ConfigurationSection + ":SlotName", slotName),
-                (ReplicationOptions.ConfigurationSection + ":PublicationName", publicationName),
-                (ReplicationOptions.ConfigurationSection + ":Binary", binary ? "true" : "false")),
+                (ReplicationOptions.ConfigurationSection + ":PublicationName", publicationName)),
             fixture.BuildOptions<OutboxStorageOptions>(
                 OutboxStorageOptions.ConfigurationSection,
-                (OutboxStorageOptions.ConfigurationSection + ":Schema", $" {schema.ToUpperInvariant()} "),
-                (OutboxStorageOptions.ConfigurationSection + ":Table", "Messages")),
+                (OutboxStorageOptions.ConfigurationSection + ":WalMessagePrefix", $" {Prefix} ")),
             Options.Create(new ProcessorOptions()),
             new ReplicationProgress(),
             TimeProvider.System,

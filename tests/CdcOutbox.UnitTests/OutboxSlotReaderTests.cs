@@ -8,48 +8,6 @@ namespace CdcOutbox.UnitTests;
 public sealed class OutboxSlotReaderTests
 {
     [Fact]
-    public void NormalizeIdentifier_TrimsAndLowercasesLikeUnquotedSqlIdentifier()
-    {
-        OutboxSlotReader.NormalizeIdentifier("Outbox ").ShouldBe("outbox");
-        OutboxSlotReader.NormalizeIdentifier(" Messages").ShouldBe("messages");
-        OutboxSlotReader.NormalizeIdentifier("outbox").ShouldBe("outbox");
-    }
-
-    [Fact]
-    public void IsOutboxRelation_MatchingNamespaceAndTable_True()
-    {
-        OutboxSlotReader.IsOutboxRelation("outbox", "messages", "outbox", "messages").ShouldBeTrue();
-    }
-
-    [Fact]
-    public void IsOutboxRelation_OtherTable_False()
-    {
-        OutboxSlotReader.IsOutboxRelation("outbox", "notes", "outbox", "messages").ShouldBeFalse();
-    }
-
-    [Fact]
-    public void IsOutboxRelation_OtherSchema_False()
-    {
-        OutboxSlotReader.IsOutboxRelation("public", "messages", "outbox", "messages").ShouldBeFalse();
-    }
-
-    [Fact]
-    public void IsOutboxRelation_WireNameWithDifferentCase_False()
-    {
-        OutboxSlotReader.IsOutboxRelation("outbox", "Messages", "outbox", "messages").ShouldBeFalse();
-    }
-
-    [Fact]
-    public void FindForeignRelationWarning_NamesRelationAndPublication()
-    {
-        var warning = OutboxSlotReader.FindForeignRelationWarning("it_s_abc", "notes", "it_pub");
-
-        warning.ShouldContain("it_s_abc.notes");
-        warning.ShouldContain("it_pub");
-        warning.ShouldContain("публика");
-    }
-
-    [Fact]
     public void FindReadingIssue_SlotBusy_TransientWithSqlState()
     {
         var issue = OutboxSlotReader.FindReadingIssue(new PostgresException(
@@ -129,14 +87,15 @@ public sealed class OutboxSlotReaderTests
     [Fact]
     public void FindReadingIssue_DecodeError_MentionsReread()
     {
-        var formatIssue = OutboxSlotReader.FindReadingIssue(new FormatException("Колонка topic: NULL"));
+        var formatIssue = OutboxSlotReader.FindReadingIssue(new FormatException("Обрыв кадра OBX при чтении поля topic"));
         formatIssue.IsTerminal.ShouldBeFalse();
         formatIssue.Description.ShouldContain("декодирования");
         formatIssue.Description.ShouldContain("перечитано");
 
-        var planIssue = OutboxSlotReader.FindReadingIssue(
-            new InvalidOperationException("Таблица outbox не соответствует контракту"));
-        planIssue.Description.ShouldContain("декодирования");
+        var invalidFrameIssue = OutboxSlotReader.FindReadingIssue(
+            new InvalidOperationException("Кадр OBX не соответствует контракту"));
+        invalidFrameIssue.IsTerminal.ShouldBeFalse();
+        invalidFrameIssue.Description.ShouldContain("декодирования");
     }
 
     [Fact]

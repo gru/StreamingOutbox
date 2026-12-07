@@ -10,11 +10,11 @@
 | `src/CdcOutbox.Host` | хост сервиса (ASP.NET Core): `Program.cs`, health-эндпоинты, `/metrics`, бюджет остановки |
 | `tests/CdcOutbox.UnitTests` | unit-тесты продукта — чистая логика без живых PostgreSQL/Kafka |
 | `tests/CdcOutbox.IntegrationTests` | интеграционные тесты на реальных PostgreSQL/Kafka (одноразовый мини-стенд `docker-compose.tests.yml`) |
-| `testloop/Writer` | генератор нагрузки: пишет батчи в outbox-таблицу (INSERT+DELETE одной транзакцией), HTTP `:18080` |
+| `testloop/Writer` | генератор нагрузки: пишет батчи в WAL одним кадром OBX v1 (`outbox.emit_frame`), HTTP `:18080` |
 | `testloop/Writer.UnitTests` | unit-тесты Writer |
 | `testloop/KafkaValidator` | валидатор доставки: независимый консюмер Kafka, сверяет прогоны Writer (missing/extra/dup), HTTP `:18083` |
 | `testloop/KafkaValidator.UnitTests` | unit-тесты валидатора |
-| `testloop/IntegrationTests` | контрактные тесты тестового контура (таблица outbox, publication — на живом стенде) |
+| `testloop/IntegrationTests` | контрактные тесты тестового контура (формат сообщения Writer → Kafka → KafkaValidator, без стенда) |
 
 Writer и KafkaValidator — самостоятельные сервисы тестового контура: общего кода с outbox-сервисом и между собой не имеют.
 
@@ -22,9 +22,8 @@ Writer и KafkaValidator — самостоятельные сервисы те�
 
 | Каталог | Содержимое |
 |---|---|
-| `infrastructure/` | определение стенда: `patroni/` (образ Patroni поверх postgres:17.2, bootstrap кластера), `postgres/init/` (роли, БД, схема outbox, publication — SQL инициализации), `haproxy/` (маршрутизация на текущий primary), `prometheus/` (конфиг Prometheus + кастомные запросы postgres-exporter) |
+| `infrastructure/` | определение стенда: `patroni/` (образ Patroni поверх postgres:17.2, bootstrap кластера), `postgres/init/` (роли, БД, схема и функции записи `outbox.emit_*`, publication — SQL инициализации), `haproxy/` (маршрутизация на текущий primary), `prometheus/` (конфиг Prometheus + кастомные запросы postgres-exporter) |
 | `src/`, `tests/`, `testloop/` | код решения — см. таблицу проектов выше |
-| `testruns/` | результаты прогонов: нагрузочные тесты (`loadtest-*.md` — text/binary/batchsize, батч 1) и отказоустойчивость (`faulttest-*.md` + логи фаз) — имена файлов отражают условия и тип тестирования |
 
 В корне: `docker-compose.yml` — полный стенд (Patroni/PostgreSQL ×3, etcd ×3, HAProxy, Kafka ×3, Prometheus с экспортёрами, пара `cdc-outbox-1`/`cdc-outbox-2`, Writer, валидатор); `docker-compose.tests.yml` — одноразовый мини-стенд интеграционных тестов (PostgreSQL + Kafka, без публикации портов); `Directory.Build.props` — строгая сборка (`TreatWarningsAsErrors`, анализаторы, StyleCop-правила порядка членов); `.env` / `.env.example` — переменные стенда.
 
@@ -43,7 +42,7 @@ Writer и KafkaValidator — самостоятельные сервисы те�
 
 ## Стенд
 
-Полный состав — `docker-compose.yml`: Patroni/PostgreSQL 17 ×3 (etcd ×3, HAProxy), Kafka KRaft ×3, Prometheus с экспортёрами, init-db/kafka-init (идемпотентная инициализация ролей/БД/таблицы/publication/топиков), Writer, валидатор, пара `cdc-outbox-1`/`cdc-outbox-2` (версии образов — `AGENTS.md` «Версии и контракты»). Все подключения к PostgreSQL — через HAProxy; docker-сеть `outbox-net` 10.98.0.0/16, host-порты совпадают со старым стендом `streaming-polling-outbox` — оба одновременно не поднять.
+Полный состав — `docker-compose.yml`: Patroni/PostgreSQL 17 ×3 (etcd ×3, HAProxy), Kafka KRaft ×3, Prometheus с экспортёрами, init-db/kafka-init (идемпотентная инициализация ролей/БД/функций записи/publication/топиков), Writer, валидатор, пара `cdc-outbox-1`/`cdc-outbox-2` (версии образов — `AGENTS.md` «Версии и контракты»). Все подключения к PostgreSQL — через HAProxy; docker-сеть `outbox-net` 10.98.0.0/16, host-порты совпадают со старым стендом `streaming-polling-outbox` — оба одновременно не поднять.
 
 Порты: HAProxy **5432** (stats 8404); Patroni REST 8008–8010; Kafka 9092–9094; Prometheus 9090; Writer 18080; валидатор 18083; cdc-outbox-1 18084; cdc-outbox-2 18085.
 
@@ -63,7 +62,7 @@ docker compose --profile redundancy up -d --no-deps cdc-outbox-2
 # + docker compose restart prometheus (bind-mount одиночного файла — рестарт обязателен)
 ```
 
-Объекты БД (создаёт init-db идемпотентно): БД `outbox` — bootstrap-методом Patroni `bootstrap-with-appdb` (PG17 slotsync синхронизирует failover-слоты только БД из `dbname` primary_conninfo); схема/таблица/publication — README «PostgreSQL и Patroni»; failover-слот `outbox_slot` создаёт сам сервис при первом старте. Роли: `sys_writer` (CONNECT, USAGE схемы, INSERT/DELETE, колоночный SELECT(id), USAGE на identity-последовательность), `sys_replication` (README), `sys_monitor` — `pg_monitor` **WITH INHERIT TRUE** (грабля PG16+: опция inherit членства фиксируется в момент GRANT, позже `ALTER ROLE … INHERIT` её не обновляет — permission denied на каждом scrape).
+Объекты БД (создаёт init-db идемпотентно): БД `outbox` — bootstrap-методом Patroni `bootstrap-with-appdb` (PG17 slotsync синхронизирует failover-слоты только БД из `dbname` primary_conninfo); схема `outbox` с последовательностью `outbox.wal_messages_id_seq`, SECURITY DEFINER-функциями `outbox.emit_frame`/`outbox.emit_message` и пустой publication `outbox_wal_publication` — README «Источник событий: логические WAL-сообщения»; failover-слот `outbox_slot` создаёт сам сервис при первом старте. Роли (README «Права ролей»): `sys_writer` (CONNECT, USAGE схемы, EXECUTE на `outbox.emit_frame`/`outbox.emit_message`), `sys_replication` (REPLICATION, CONNECT), `sys_monitor` — `pg_monitor` **WITH INHERIT TRUE** (грабля PG16+: опция inherit членства фиксируется в момент GRANT, позже `ALTER ROLE … INHERIT` её не обновляет — permission denied на каждом scrape).
 
 Кастомные запросы postgres-exporter (`infrastructure/prometheus/postgres-exporter-queries.yaml`): bool → `CASE 1/0`; байты → `double precision` (LSN до 2^48 точно в float64); primary-only запросы — `WHERE NOT pg_is_in_recovery()`; колонки с возможными NULL — отдельными запросами с `IS NOT NULL` (иначе NaN-сэмплы); префиксы `pg_slot_*` не совпадают со встроенным коллектором.
 
@@ -76,6 +75,6 @@ docker compose --profile redundancy up -d --no-deps cdc-outbox-2
 - `prometheus.yml`/`queries.yaml` — bind-mount одиночных файлов: правки на хосте видны контейнеру только после рестарта сервиса.
 - Graceful `switchover` при живом консюмере слота может виснуть — лечится рестартом активного экземпляра (грабля старого стенда).
 - Редактировать работающий bash-скрипт нельзя (bash дочитывает файл по offset) — фиксить после завершения прогона.
-- `stand.sh check` — 59 проверок (62 с профилем `redundancy`, код ≠ 0 при провале); postgres-exporter может залипнуть на мёртвых соединениях после серии смен лидера — харнесс рестартует его сам.
+- `stand.sh check` — 64 проверки (67 с профилем `redundancy`, код ≠ 0 при провале); postgres-exporter может залипнуть на мёртвых соединениях после серии смен лидера — харнесс рестартует его сам.
 
-Из старого стенда не перенесены: PgBouncer (pooling — пул Npgsql), polling-слой (`sys_app`, схема `cdc`, SECURITY DEFINER-функции), cAdvisor (Docker Desktop с containerd видит только VM-root), харнессы ha-suite/benchmark/collect-results (базовые инъекции закрыты `stand.sh fail/restore` и приёмочными харнессами).
+Из старого стенда не перенесены: PgBouncer (pooling — пул Npgsql), polling-слой (`sys_app`, схема `cdc` с её функциями), cAdvisor (Docker Desktop с containerd видит только VM-root), харнессы ha-suite/benchmark/collect-results (базовые инъекции закрыты `stand.sh fail/restore` и приёмочными харнессами).

@@ -29,10 +29,6 @@ public static class CdcOutboxServiceCollectionExtensions
         services.AddOptions<OutboxStorageOptions>()
             .Bind(configuration.GetSection(OutboxStorageOptions.ConfigurationSection))
             .ValidateDataAnnotations()
-            .Validate(
-                static options => options.Mode != OutboxStorageMode.WalMessages
-                    || !string.IsNullOrWhiteSpace(options.WalMessagePrefix),
-                "CdcOutbox:Storage:WalMessagePrefix не задан для режима WalMessages.")
             .ValidateOnStart();
 
         services.AddOptions<KafkaOptions>()

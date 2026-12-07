@@ -1,6 +1,6 @@
 -- Роли прикладных пользователей и мониторинга.
 
--- sys_writer: Writer — запись тестовой нагрузки в outbox.messages.
+-- sys_writer: Writer — запись тестовой нагрузки в WAL (outbox.emit_frame).
 SELECT format('CREATE ROLE sys_writer LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT PASSWORD %L',
               :'sys_writer_password')
 WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'sys_writer') \gexec

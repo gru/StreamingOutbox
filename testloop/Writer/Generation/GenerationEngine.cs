@@ -285,12 +285,11 @@ public sealed class GenerationEngine(OutboxWriter db, WriterMetrics metrics, ILo
         long bodyBytes = 0;
         try
         {
-            var ids = await db.ReserveIdsAsync(size, ctx.Profile.WriteMode, ctx.HardCts.Token, ctx.StopCts.Token);
+            var ids = db.ReserveIds(size);
             (messages, bodyBytes) = MessageFactory.CreateBatch(ids, ctx.Profile.RunId, ctx.Profile.MessageSizeBytes);
 
             var res = await db.WriteBatchAsync(
                 messages,
-                ctx.Profile.WriteMode,
                 ctx.Profile.WalMessagePrefix,
                 ctx.HardCts.Token,
                 ctx.StopCts.Token);
@@ -303,14 +302,12 @@ public sealed class GenerationEngine(OutboxWriter db, WriterMetrics metrics, ILo
                 switch (res.Outcome)
                 {
                     case BatchOutcome.Committed:
-                    case BatchOutcome.AlreadyCommitted:
                         ctx.Written += messages.Length;
                         ctx.Bytes += bodyBytes;
                         ctx.Commits++;
-                        if (res.Outcome == BatchOutcome.Committed) ctx.CommitMs.Add(res.CommitDurationMs);
+                        ctx.CommitMs.Add(res.CommitDurationMs);
                         ctx.BatchMs.Add(res.BatchDurationMs);
                         ctx.WrittenIds.AddRange(ids);
-                        if (res.Outcome == BatchOutcome.AlreadyCommitted) ctx.AlreadyCommitted += messages.Length;
                         if (res.LastTransientError is not null)
                             ctx.ErrorMessages.Add($"{DateTimeOffset.UtcNow:O} transient→resolved: {Trunc(res.LastTransientError)}");
                         break;
@@ -336,12 +333,10 @@ public sealed class GenerationEngine(OutboxWriter db, WriterMetrics metrics, ILo
             switch (res.Outcome)
             {
                 case BatchOutcome.Committed:
-                case BatchOutcome.AlreadyCommitted:
                     metrics.MessagesWritten.Inc(messages.Length);
                     metrics.BytesWritten.Inc(bodyBytes);
                     metrics.BatchDurationMs.Observe(res.BatchDurationMs);
-                    if (res.Outcome == BatchOutcome.Committed)
-                        metrics.CommitDurationMs.Observe(res.CommitDurationMs);
+                    metrics.CommitDurationMs.Observe(res.CommitDurationMs);
                     break;
                 case BatchOutcome.Cancelled:
                     metrics.AmbiguousCommits.Inc();
@@ -357,16 +352,6 @@ public sealed class GenerationEngine(OutboxWriter db, WriterMetrics metrics, ILo
                 logger.LogError("Прогон {RunId}: фатальная ошибка записи батча ({Count} сообщений): {Error}",
                     ctx.Profile.RunId, messages.Length, res.FatalError);
             }
-        }
-        catch (OperationCanceledException)
-        {
-            lock (ctx.Sync)
-            {
-                ctx.Ambiguous += size;
-                ctx.ErrorMessages.Add($"{DateTimeOffset.UtcNow:O} AMBIGUOUS (отмена до вставки, при резервировании id)");
-            }
-            metrics.AmbiguousCommits.Inc();
-            metrics.AddWriteError("ambiguous");
         }
         catch (Exception ex)
         {
@@ -391,7 +376,7 @@ public sealed class GenerationEngine(OutboxWriter db, WriterMetrics metrics, ILo
     {
         var p = ctx.Profile;
         DateTimeOffset finished;
-        long written, bytes, dispatched, alreadyCommitted, ambiguous, failed;
+        long written, bytes, dispatched, ambiguous, failed;
         int batches, commits, reconnects;
         List<long> writtenIds, ambiguousIds, failedIds;
         List<double> commitMs, batchMs;
@@ -402,7 +387,7 @@ public sealed class GenerationEngine(OutboxWriter db, WriterMetrics metrics, ILo
         {
             finished = DateTimeOffset.UtcNow;
             written = ctx.Written; bytes = ctx.Bytes; dispatched = ctx.Dispatched;
-            alreadyCommitted = ctx.AlreadyCommitted; ambiguous = ctx.Ambiguous; failed = ctx.Failed;
+            ambiguous = ctx.Ambiguous; failed = ctx.Failed;
             batches = ctx.Batches; commits = ctx.Commits; reconnects = ctx.Reconnects;
             writtenIds = ctx.WrittenIds; ambiguousIds = ctx.AmbiguousIds; failedIds = ctx.FailedIds;
             commitMs = ctx.CommitMs; batchMs = ctx.BatchMs; errors = new List<string>(ctx.ErrorMessages);
@@ -447,7 +432,6 @@ public sealed class GenerationEngine(OutboxWriter db, WriterMetrics metrics, ILo
             DurationSeconds = durationSec,
             DispatchedMessages = dispatched,
             WrittenMessages = written,
-            AlreadyCommittedDuplicates = alreadyCommitted,
             AmbiguousUnresolved = ambiguous,
             FailedMessages = failed,
             BytesWritten = bytes,
@@ -480,9 +464,9 @@ public sealed class GenerationEngine(OutboxWriter db, WriterMetrics metrics, ILo
         metrics.GenerationActive.Set(0);
 
         logger.LogInformation(
-            "Прогон {RunId} завершён: {State} ({Reason}): written={Written} ({Bytes} B) за {Dur:F1}s = {Rate:F1} msg/s; alreadyCommitted={AC} ambiguous={Amb} failed={Fail}; commit p50/p95/p99 = {P50:F1}/{P95:F1}/{P99:F1} ms; reconnects={Re}",
+            "Прогон {RunId} завершён: {State} ({Reason}): written={Written} ({Bytes} B) за {Dur:F1}s = {Rate:F1} msg/s; ambiguous={Amb} failed={Fail}; commit p50/p95/p99 = {P50:F1}/{P95:F1}/{P99:F1} ms; reconnects={Re}",
             p.RunId, state, reason, written, bytes, durationSec, results.ActualRatePerSecond,
-            alreadyCommitted, ambiguous, failed, cp50, cp95, cp99, reconnects);
+            ambiguous, failed, cp50, cp95, cp99, reconnects);
     }
 
     private static string Trunc(string s) => s.Length <= 300 ? s : s[..300];
@@ -505,7 +489,7 @@ public sealed class GenerationEngine(OutboxWriter db, WriterMetrics metrics, ILo
         public volatile bool Fatal;
         public string? FatalError;
 
-        public long Dispatched, DispatchedBytes, Written, Bytes, AlreadyCommitted, Ambiguous, Failed;
+        public long Dispatched, DispatchedBytes, Written, Bytes, Ambiguous, Failed;
         public int Batches, Commits, Reconnects;
 
         public required LoadProfile Profile { get; init; }

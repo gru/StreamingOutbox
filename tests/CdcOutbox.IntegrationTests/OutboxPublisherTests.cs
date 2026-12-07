@@ -20,15 +20,15 @@ public sealed class OutboxPublisherTests(IntegrationFixture fixture)
     [Fact]
     public async Task PublishPipeline_DeliversSlotMessagesToKafka()
     {
-        var schema = await CreateOutboxSchemaAsync();
         var publicationName = IntegrationFixture.NewName();
-        await fixture.CreatePublicationAsync(publicationName, schema, new[] { "messages" });
+        await fixture.CreateEmptyPublicationAsync(publicationName);
         var slotName = IntegrationFixture.NewName();
         await fixture.CreateLogicalSlotAsync(slotName);
         var topic = IntegrationFixture.NewName();
         await fixture.CreateTopicAsync(topic, partitions: 3);
         var checkpointTopic = IntegrationFixture.NewName();
         await fixture.CreateTopicAsync(checkpointTopic);
+        var prefix = IntegrationFixture.NewName();
 
         var registry = new CollectorRegistry();
         var metrics = new OutboxMetrics(registry, slotName);
@@ -47,8 +47,7 @@ public sealed class OutboxPublisherTests(IntegrationFixture fixture)
                 (ReplicationOptions.ConfigurationSection + ":PublicationName", publicationName)),
             fixture.BuildOptions<OutboxStorageOptions>(
                 OutboxStorageOptions.ConfigurationSection,
-                (OutboxStorageOptions.ConfigurationSection + ":Schema", schema),
-                (OutboxStorageOptions.ConfigurationSection + ":Table", "messages")),
+                (OutboxStorageOptions.ConfigurationSection + ":WalMessagePrefix", prefix)),
             processorOptions,
             progress,
             TimeProvider.System,
@@ -62,11 +61,11 @@ public sealed class OutboxPublisherTests(IntegrationFixture fixture)
         var reading = reader.ReadAsync(channel.Writer, cts.Token);
 
         var createdAt = new DateTime(2026, 10, 17, 6, 42, 11, 123, 456, DateTimeKind.Utc);
-        await fixture.InsertOutboxMessagesAsync(
-            schema,
-            new OutboxInsert(topic, [0x0a, 0x0b, 0x0c], [0xde, 0xad, 0xbe, 0xef], CreatedAt: createdAt),
-            new OutboxInsert(topic, [0x01, 0x02], [0x03, 0x04], CreatedAt: createdAt),
-            new OutboxInsert(topic, [0x05], [0x06], CreatedAt: createdAt));
+        await fixture.EmitOutboxMessagesAsync(
+            prefix,
+            IntegrationFixture.CreateMessage(1, topic, [0x0a, 0x0b, 0x0c], [0xde, 0xad, 0xbe, 0xef], createdAt),
+            IntegrationFixture.CreateMessage(2, topic, [0x01, 0x02], [0x03, 0x04], createdAt),
+            IntegrationFixture.CreateMessage(3, topic, [0x05], [0x06], createdAt));
 
         var consumed = fixture.ConsumeTopic(topic, expected: 3);
         consumed.Count.ShouldBe(3);
@@ -144,14 +143,6 @@ public sealed class OutboxPublisherTests(IntegrationFixture fixture)
                 TimeProvider.System,
                 NullLogger<CheckpointStore>.Instance),
             NullLogger<OutboxPublisher>.Instance);
-
-    private async Task<string> CreateOutboxSchemaAsync()
-    {
-        var schema = IntegrationFixture.NewSchemaName();
-        await fixture.CreateSchemaAsync(schema);
-        await fixture.CreateOutboxMessagesTableAsync(schema);
-        return schema;
-    }
 
     private static async Task<string> WaitForExportAsync(CollectorRegistry registry, string expected, TimeSpan? timeout = null)
     {

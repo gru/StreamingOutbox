@@ -48,14 +48,9 @@ public sealed class RunResults
     public long DispatchedMessages { get; set; }
 
     /// <summary>
-    /// Зафиксированные commit'ом сообщения (включая доказанные ретраем, см. AlreadyCommittedDuplicates).
+    /// Зафиксированные commit'ом сообщения.
     /// </summary>
     public long WrittenMessages { get; set; }
-
-    /// <summary>
-    /// Неоднозначные commit'ы, разрешённые повтором (unique violation по PK).
-    /// </summary>
-    public long AlreadyCommittedDuplicates { get; set; }
 
     /// <summary>
     /// Сообщения с незавершённым исходом commit (остановка во время retry после сбоя соединения).

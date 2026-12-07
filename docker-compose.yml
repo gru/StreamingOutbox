@@ -221,11 +221,11 @@ services:
       pg3: {condition: service_healthy}
 
   # ---------- Идемпотентная инициализация БД (one-shot) ----------
-  # Создаёт роли (sys_writer/sys_replication/sys_monitor), БД outbox, схему и
-  # таблицу outbox.messages, publication outbox_publication, выставляет
-  # synchronized_standby_slots. Failover-слот НЕ создаёт — его создаёт сам
-  # outbox-сервис при первом старте (README «Publication»; условия слота —
-  # AGENTS.md «Failover-слот»). Повторный
+  # Создаёт роли (sys_writer/sys_replication/sys_monitor), БД outbox, схему с
+  # функциями записи WAL-сообщений, пустую publication outbox_wal_publication,
+  # выставляет synchronized_standby_slots. Failover-слот НЕ создаёт — его создаёт сам
+  # outbox-сервис при первом старте (README «Источник событий: логические
+  # WAL-сообщения»; условия слота — AGENTS.md «Failover-слот»). Повторный
   # запуск: scripts/init/apply-bootstrap.sh.
 
   init-db:
@@ -246,7 +246,7 @@ services:
         until psql -h haproxy -U postgres -d postgres -tAc "SELECT pg_is_in_recovery()" 2>/dev/null | grep -q f; do
           sleep 2
         done
-        for f in /init/00-roles.sql /init/01-appdb-objects.sql /init/02-sync-slots.sql /init/03-outbox-publication.sql /init/04-wal-messages.sql; do
+        for f in /init/00-roles.sql /init/01-appdb-objects.sql /init/02-sync-slots.sql /init/04-wal-messages.sql; do
           echo "[init-db] Applying $$f"
           psql -v ON_ERROR_STOP=1 -h haproxy -U postgres -d postgres \
             -v sys_writer_password="$$SYS_WRITER_PASSWORD" \
@@ -371,7 +371,7 @@ services:
 
   # ---------- Writer (тестовый контур) ----------
 
-  # Генератор нагрузки: INSERT+DELETE-батчи в outbox.messages от sys_writer,
+  # Генератор нагрузки: батчи кадрами OBX v1 в WAL (outbox.emit_frame) от sys_writer,
   # напрямую через haproxy:5432 (PgBouncer в стенде отсутствует — решение
   # владельца). НЕ зависит от Kafka: запись продолжается при полной
   # недоступности брокеров — depends_on закрывает только путь записи.
@@ -389,7 +389,6 @@ services:
       WRITER__DEFAULTS__MESSAGESIZEBYTES: "1024"
       WRITER__DEFAULTS__PARALLELISM: "4"
       WRITER__DEFAULTS__BATCHSIZE: "100"
-      WRITER__DEFAULTS__WRITEMODE: "${WRITER__DEFAULTS__WRITEMODE:-InsertDelete}"
       WRITER__DEFAULTS__WALMESSAGEPREFIX: "${WRITER__DEFAULTS__WALMESSAGEPREFIX:-outbox}"
     networks: [outbox-net]
     ports:
@@ -458,11 +457,7 @@ services:
       ASPNETCORE_URLS: http://+:8080
       CDCOUTBOX__POSTGRES__CONNECTIONSTRING: "Host=haproxy;Port=5432;Database=outbox;Username=sys_replication;Application Name=cdc-outbox;Password=${SYS_REPLICATION_PASSWORD:?set in .env}"
       CDCOUTBOX__REPLICATION__SLOTNAME: "${CDCOUTBOX__REPLICATION__SLOTNAME:-outbox_slot}"
-      CDCOUTBOX__REPLICATION__PUBLICATIONNAME: "${CDCOUTBOX__REPLICATION__PUBLICATIONNAME:-outbox_publication}"
-      CDCOUTBOX__REPLICATION__BINARY: "${CDCOUTBOX__REPLICATION__BINARY:-false}"
-      CDCOUTBOX__STORAGE__SCHEMA: "${CDCOUTBOX__STORAGE__SCHEMA:-outbox}"
-      CDCOUTBOX__STORAGE__TABLE: "${CDCOUTBOX__STORAGE__TABLE:-messages}"
-      CDCOUTBOX__STORAGE__MODE: "${CDCOUTBOX__STORAGE__MODE:-Table}"
+      CDCOUTBOX__REPLICATION__PUBLICATIONNAME: "${CDCOUTBOX__REPLICATION__PUBLICATIONNAME:-outbox_wal_publication}"
       CDCOUTBOX__STORAGE__WALMESSAGEPREFIX: "${CDCOUTBOX__STORAGE__WALMESSAGEPREFIX:-outbox}"
       CDCOUTBOX__KAFKA__BOOTSTRAPSERVERS: kafka1:9092,kafka2:9092,kafka3:9092
       CDCOUTBOX__KAFKA__ENABLEIDEMPOTENCE: "true"

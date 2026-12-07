@@ -19,13 +19,8 @@ public sealed class ReplicationOptions
     public string SlotName { get; set; } = string.Empty;
 
     /// <summary>
-    /// Имя publication с outbox-таблицей.
+    /// Имя publication логических сообщений.
     /// </summary>
     [Required(ErrorMessage = "CdcOutbox:Replication:PublicationName не задана.")]
     public string PublicationName { get; set; } = string.Empty;
-
-    /// <summary>
-    /// Бинарный формат значений pgoutput.
-    /// </summary>
-    public bool Binary { get; set; }
 }

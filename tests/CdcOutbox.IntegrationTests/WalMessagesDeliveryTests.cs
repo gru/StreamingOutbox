@@ -55,16 +55,12 @@ public sealed class WalMessagesDeliveryTests(IntegrationFixture fixture)
             ("CdcOutbox:Replication:PublicationName", "outbox_wal_publication"));
         var storageOptions = fixture.BuildOptions<OutboxStorageOptions>(
             OutboxStorageOptions.ConfigurationSection,
-            ("CdcOutbox:Storage:Schema", "outbox"),
-            ("CdcOutbox:Storage:Table", "messages"),
-            ("CdcOutbox:Storage:Mode", nameof(OutboxStorageMode.WalMessages)),
             ("CdcOutbox:Storage:WalMessagePrefix", prefix));
 
         // 1. Проверяем, что PublicationVerifier принимает пустую outbox_wal_publication под sys_replication
         var verifier = new PublicationVerifier(
             replPostgresOptions,
             replicationOptions,
-            storageOptions,
             NullLogger<PublicationVerifier>.Instance);
         await verifier.VerifyAsync(CancellationToken.None);
 
@@ -184,8 +180,9 @@ public sealed class WalMessagesDeliveryTests(IntegrationFixture fixture)
             "END $$;");
 
         await fixture.ExecuteAsync("CREATE SCHEMA IF NOT EXISTS outbox");
+        await fixture.ExecuteAsync("REVOKE ALL ON SCHEMA outbox FROM PUBLIC");
         await fixture.ExecuteAsync("GRANT CONNECT ON DATABASE outbox TO sys_writer, sys_replication");
-        await fixture.ExecuteAsync("GRANT USAGE ON SCHEMA outbox TO sys_writer, sys_replication");
+        await fixture.ExecuteAsync("GRANT USAGE ON SCHEMA outbox TO sys_writer");
     }
 
     private async Task ApplyWalInitScriptAsync()

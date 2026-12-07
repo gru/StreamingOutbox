@@ -1,7 +1,7 @@
 namespace Writer.Contracts;
 
 /// <summary>
-/// Ожидаемый набор id прогона для KafkaValidator (id — bigint таблицы outbox.messages).
+/// Ожидаемый набор id прогона для KafkaValidator (id — bigint сообщения кадра OBX).
 /// </summary>
 /// <param name="RunId">Идентификатор прогона.</param>
 /// <param name="WrittenCount">Число записанных сообщений.</param>

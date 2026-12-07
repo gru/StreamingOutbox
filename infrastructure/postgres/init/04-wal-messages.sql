@@ -1,5 +1,7 @@
--- Режим прямой доставки сообщений через WAL (pg_logical_emit_message, формат OBX v1)
--- рядом со штатной таблицей outbox.messages.
+-- Доставка сообщений через WAL (pg_logical_emit_message, формат OBX v1):
+-- последовательность идентификаторов, SECURITY DEFINER-функции записи,
+-- пустая publication и права писателя (README «Источник событий: логические
+-- WAL-сообщения»).
 -- Идемпотентно. Выполняется от имени postgres на primary.
 
 \connect outbox
@@ -81,7 +83,7 @@ BEGIN
 END;
 $$;
 
--- ---------- 3. Пустая publication для режима WalMessages ----------
+-- ---------- 3. Пустая publication ----------
 
 SELECT 'CREATE PUBLICATION outbox_wal_publication WITH (publish = ''insert'')'
 WHERE NOT EXISTS (SELECT FROM pg_publication WHERE pubname = 'outbox_wal_publication') \gexec

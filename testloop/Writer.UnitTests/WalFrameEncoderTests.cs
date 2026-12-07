@@ -53,14 +53,13 @@ public sealed class WalFrameEncoderTests
     }
 
     [Fact]
-    public void LoadProfile_WalEmit_ResolvesPrefixAndRejectsEmptyPrefix()
+    public void LoadProfile_ResolvesPrefixAndRejectsEmptyPrefix()
     {
         var options = new WriterOptions
         {
             Defaults = new LoadProfileDefaults
             {
                 TotalMessages = 10,
-                WriteMode = WriterWriteMode.WalEmit,
                 WalMessagePrefix = "custom_prefix",
             },
         };
@@ -68,9 +67,12 @@ public sealed class WalFrameEncoderTests
         var errors = new List<string>();
         var valid = LoadProfile.Resolve(options, null, errors);
         valid.ShouldNotBeNull();
-        valid.WriteMode.ShouldBe(WriterWriteMode.WalEmit);
         valid.WalMessagePrefix.ShouldBe("custom_prefix");
         errors.ShouldBeEmpty();
+
+        var overridden = LoadProfile.Resolve(options, new RunSpec { WalMessagePrefix = " request_prefix " }, new List<string>());
+        overridden.ShouldNotBeNull();
+        overridden!.WalMessagePrefix.ShouldBe("request_prefix");
 
         options.Defaults.WalMessagePrefix = "   ";
         var invalid = LoadProfile.Resolve(options, null, errors);

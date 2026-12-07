@@ -3,7 +3,7 @@ namespace KafkaValidator.Validation;
 /// <summary>
 /// Ожидаемый набор id прогона: источник — Writer (GET /api/generation/results/ids)
 /// или явные массивы в запросе (сохранённый на время теста набор).
-/// id — bigint таблицы outbox.messages.
+/// id — bigint сообщения кадра OBX.
 /// </summary>
 /// <param name="RunId">Идентификатор прогона.</param>
 /// <param name="WrittenIds">id, зафиксированные commit'ом Writer.</param>

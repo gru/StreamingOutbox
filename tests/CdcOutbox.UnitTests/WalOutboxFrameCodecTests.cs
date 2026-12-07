@@ -138,31 +138,87 @@ public sealed class WalOutboxFrameCodecTests
         var zeroCount = valid.ToArray();
         BinaryPrimitives.WriteInt32BigEndian(zeroCount.AsSpan(4, 4), 0);
         Should.Throw<FormatException>(() => WalOutboxFrameCodec.Decode(zeroCount, []));
+
+        var negativeLength = valid.ToArray();
+        BinaryPrimitives.WriteInt32BigEndian(negativeLength.AsSpan(25, 4), -1);
+        Should.Throw<FormatException>(() => WalOutboxFrameCodec.Decode(negativeLength, []));
     }
 
     [Fact]
-    public void PublicationVerifier_WalMessagesMode_AllowsEmptyPublicationAndRejectsMissing()
+    public void Decode_BoundaryValues_RoundTrips()
     {
-        var emptyExisting = new PublicationState(
-            Exists: true,
-            PublishesInserts: false,
-            PublishesUpdates: false,
-            PublishesDeletes: false,
-            PublishesTruncates: false,
-            ContainsOutboxTable: false);
+        var beforeEpoch = new DateTime(1969, 12, 31, 23, 59, 59, DateTimeKind.Utc).AddTicks(9990);
+        var messages = new[]
+        {
+            new OutboxMessage
+            {
+                Id = long.MinValue,
+                Topic = string.Empty,
+                Key = [],
+                Body = [],
+                Headers = string.Empty,
+                CreatedAt = new DateTime(0, DateTimeKind.Utc),
+            },
+            new OutboxMessage
+            {
+                Id = long.MaxValue,
+                Topic = "t",
+                Key = [1],
+                Body = [2],
+                Headers = "{}",
+                Partition = int.MinValue,
+                ProducerKey = string.Empty,
+                CreatedAt = beforeEpoch,
+            },
+        };
 
-        PublicationVerifier.FindPublicationIssue(
-                emptyExisting, "outbox_wal_publication", "outbox", "messages", OutboxStorageMode.WalMessages)
-            .ShouldBeNull();
+        var decoded = new List<OutboxMessage>();
+        WalOutboxFrameCodec.Decode(WalOutboxFrameCodec.Encode(messages), decoded);
 
-        var missing = emptyExisting with { Exists = false };
-        PublicationVerifier.FindPublicationIssue(
-                missing, "outbox_wal_publication", "outbox", "messages", OutboxStorageMode.WalMessages)
-            .ShouldNotBeNull();
+        decoded.Count.ShouldBe(2);
+        decoded[0].Id.ShouldBe(long.MinValue);
+        decoded[0].Topic.ShouldBe(string.Empty);
+        decoded[0].Headers.ShouldBe(string.Empty);
+        decoded[0].Partition.ShouldBeNull();
+        decoded[0].ProducerKey.ShouldBeNull();
+        decoded[0].CreatedAt.ShouldBe(new DateTime(0, DateTimeKind.Utc));
+        decoded[1].Id.ShouldBe(long.MaxValue);
+        decoded[1].Partition.ShouldBe(int.MinValue);
+        decoded[1].ProducerKey.ShouldBe(string.Empty);
+        decoded[1].CreatedAt.ShouldBe(beforeEpoch);
     }
 
     [Fact]
-    public void AddCdcOutbox_WalMessagesWithBlankPrefix_FailsOptionsValidation()
+    public void Decode_TimestampOutsideDateTimeRange_ThrowsFormatException()
+    {
+        var frame = WalOutboxFrameCodec.Encode([CreateSampleMessage()]);
+        BinaryPrimitives.WriteInt64BigEndian(frame.AsSpan(16, 8), long.MinValue);
+
+        Should.Throw<FormatException>(() => WalOutboxFrameCodec.Decode(frame, []));
+    }
+
+    [Fact]
+    public void Decode_AllocatesOnlyMessageAndPayloadPerMessage()
+    {
+        const int messageCount = 100;
+        const int iterations = 200;
+        var frame = WalOutboxFrameCodec.Encode(
+            Enumerable.Range(0, messageCount).Select(_ => CreateSampleMessage()).ToArray());
+        WalOutboxFrameCodec.Decode(frame, new List<OutboxMessage>(messageCount));
+
+        var destination = new List<OutboxMessage>(iterations * messageCount);
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        for (var iteration = 0; iteration < iterations; iteration++)
+        {
+            WalOutboxFrameCodec.Decode(frame, destination);
+        }
+
+        var allocatedPerMessage = (GC.GetAllocatedBytesForCurrentThread() - before) / (double)(iterations * messageCount);
+        allocatedPerMessage.ShouldBeLessThan(400);
+    }
+
+    [Fact]
+    public void AddCdcOutbox_EmptyPrefix_FailsOptionsValidation()
     {
         var config = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
@@ -171,8 +227,7 @@ public sealed class WalOutboxFrameCodecTests
                 ["CdcOutbox:Replication:SlotName"] = "outbox_slot",
                 ["CdcOutbox:Replication:PublicationName"] = "outbox_wal_publication",
                 ["CdcOutbox:Kafka:BootstrapServers"] = "localhost:9092",
-                ["CdcOutbox:Storage:Mode"] = nameof(OutboxStorageMode.WalMessages),
-                ["CdcOutbox:Storage:WalMessagePrefix"] = "   ",
+                ["CdcOutbox:Storage:WalMessagePrefix"] = "",
             })
             .Build();
 
@@ -180,7 +235,9 @@ public sealed class WalOutboxFrameCodecTests
         services.AddCdcOutbox(config);
         using var provider = services.BuildServiceProvider();
 
-        Should.Throw<OptionsValidationException>(() => _ = provider.GetRequiredService<IOptions<OutboxStorageOptions>>().Value);
+        var error = Should.Throw<OptionsValidationException>(
+            () => _ = provider.GetRequiredService<IOptions<OutboxStorageOptions>>().Value);
+        error.Failures.ShouldContain(failure => failure.Contains("WalMessagePrefix"));
     }
 
     private static OutboxMessage CreateSampleMessage() =>

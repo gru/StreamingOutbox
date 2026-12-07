@@ -292,13 +292,11 @@ vstate=$(curl -s -m 5 "${VBASE}/api/validation/state" 2>/dev/null \
 [ "${vstate}" = "running" ] && ok "валидатор state=running" || bad "валидатор state='${vstate:-?}'"
 
 # =========================================================================
-section "T1. Запись: INSERT+DELETE в одной транзакции, таблица всегда пустая"
+section "T1. Запись: логические WAL-сообщения (кадры OBX v1)"
 
 run_and_finish '{"totalMessages": 300, "messageSizeBytes": 256}' "T1" 300
 RUN1="${RID_OUT}"
 [ "$(wr 'd["ambiguousUnresolved"]')" = "0" ] && ok "T1: ambiguousUnresolved=0" || bad "T1: ambiguousUnresolved=$(wr 'd["ambiguousUnresolved"]')"
-table_rows=$(db_value "SELECT count(*) FROM outbox.messages")
-[ "${table_rows}" = "0" ] && ok "T1: таблица outbox.messages пустая (${table_rows} строк)" || bad "T1: в таблице ${table_rows} строк"
 
 # =========================================================================
 section "T2. Вердикт чистого прогона (500-уникальных, без отказов)"
@@ -326,27 +324,37 @@ section "T2b. Контракт headers: значения — текст (UTF-8),
 
 HDR_GUID=$(uuidgen | tr 'A-Z' 'a-z')
 HDR_MARKER="hdr-probe-$(date +%s)"
-HDR_ID=$(db_value "SELECT nextval('outbox.messages_id_seq')")
+HDR_ID=$(db_value "SELECT nextval('outbox.wal_messages_id_seq')")
 if [ -n "${HDR_ID}" ]; then
   key_hex=$(printf '%s' "${HDR_ID}" | od -An -tx1 | tr -d ' \n')
   body_json='{"id":'"${HDR_ID}"',"runId":"'"${HDR_GUID}"'","eventType":"probe","payload":"headers-format-probe","timestamp":"'"$(date -u +%Y-%m-%dT%H:%M:%S.000Z)"'"}'
   body_hex=$(printf '%s' "${body_json}" | od -An -tx1 | tr -d ' \n')
   headers_json='{"trace-id":"'"${HDR_MARKER}"'","content-type":"application/json"}'
-  if psql_primary -d outbox -v ON_ERROR_STOP=1 <<SQL
-BEGIN;
-INSERT INTO outbox.messages (id, topic, key, body, headers, created_at)
-OVERRIDING SYSTEM VALUE
-VALUES (${HDR_ID}, 'outbox.events', '\x${key_hex}', '\x${body_hex}', '${headers_json}', now());
-DELETE FROM outbox.messages WHERE id = ${HDR_ID};
-COMMIT;
-SQL
+  frame_hex=$(python3 - "${HDR_ID}" "${key_hex}" "${body_hex}" "${headers_json}" <<'PY'
+import struct, sys, time
+
+message_id = int(sys.argv[1])
+key = bytes.fromhex(sys.argv[2])
+body = bytes.fromhex(sys.argv[3])
+headers = sys.argv[4].encode("utf-8")
+topic = b"outbox.events"
+created_us = int(time.time() * 1_000_000)
+
+frame = b"OBX" + bytes([1]) + struct.pack(">i", 1)
+frame += struct.pack(">qq", message_id, created_us) + bytes([0])
+frame += struct.pack(">i", len(topic)) + topic
+frame += struct.pack(">i", len(key)) + key
+frame += struct.pack(">i", len(body)) + body
+frame += struct.pack(">i", len(headers)) + headers
+print(frame.hex())
+PY
+)
+  if psql_primary -d outbox -v ON_ERROR_STOP=1 -tAc "SELECT outbox.emit_frame('\x${frame_hex}'::bytea, 'outbox')" >/dev/null
   then
-    ok "T2b: probe-сообщение вставлено и удалено одной транзакцией (id=${HDR_ID})"
+    ok "T2b: probe-сообщение записано в WAL кадром OBX v1 (id=${HDR_ID})"
   else
-    bad "T2b: вставка probe-сообщения не удалась"
+    bad "T2b: запись probe-сообщения не удалась"
   fi
-  table_rows=$(db_value "SELECT count(*) FROM outbox.messages")
-  [ "${table_rows}" = "0" ] && ok "T2b: таблица по-прежнему пустая" || bad "T2b: в таблице ${table_rows} строк"
 
   # Ждём, пока валидатор увидит runId пробы (доставка до Kafka свершилась)
   u=$(wait_run_unique "${HDR_GUID}" 1 60)

@@ -459,12 +459,12 @@ public sealed class OutboxPublisher(
         }
         catch (JsonException exception)
         {
-            throw new FormatException("Колонка headers: ожидается JSON-объект строковых значений.", exception);
+            throw new FormatException("Поле headers: ожидается JSON-объект строковых значений.", exception);
         }
 
         if (parsed is null)
         {
-            throw new FormatException("Колонка headers: ожидается JSON-объект строковых значений.");
+            throw new FormatException("Поле headers: ожидается JSON-объект строковых значений.");
         }
 
         var headers = new Headers();

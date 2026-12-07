@@ -54,12 +54,7 @@ public sealed record LoadProfile
     public bool RunUntilStopped { get; init; }
 
     /// <summary>
-    /// Режим записи батчей в PostgreSQL.
-    /// </summary>
-    public WriterWriteMode WriteMode { get; init; } = WriterWriteMode.InsertDelete;
-
-    /// <summary>
-    /// Префикс WAL-сообщений для режима WalEmit.
+    /// Префикс логических WAL-сообщений прогона.
     /// </summary>
     public string WalMessagePrefix { get; init; } = "outbox";
 
@@ -81,7 +76,6 @@ public sealed record LoadProfile
             TotalPayloadBytes = r?.TotalPayloadBytes ?? d.TotalPayloadBytes,
             DurationSeconds = r?.DurationSeconds ?? d.DurationSeconds,
             RunUntilStopped = r?.RunUntilStopped ?? d.RunUntilStopped,
-            WriteMode = r?.WriteMode ?? d.WriteMode,
             WalMessagePrefix = string.IsNullOrWhiteSpace(r?.WalMessagePrefix)
                 ? d.WalMessagePrefix
                 : r.WalMessagePrefix.Trim(),
@@ -92,7 +86,7 @@ public sealed record LoadProfile
         if (profile.Parallelism is < 1 or > 64)
             errors.Add($"parallelism должен быть в [1..64], получено {profile.Parallelism}");
         if (profile.BatchSize is < 1 or > OutboxWriter.MaxBatchSize)
-            errors.Add($"batchSize должен быть в [1..{OutboxWriter.MaxBatchSize}] (6 параметров на строку, лимит протокола 65535), получено {profile.BatchSize}");
+            errors.Add($"batchSize должен быть в [1..{OutboxWriter.MaxBatchSize}], получено {profile.BatchSize}");
         if (profile.RatePerSecond is < 1)
             errors.Add($"ratePerSecond должен быть >= 1 или отсутствовать (без лимита), получено {profile.RatePerSecond}");
         if (profile.DurationSeconds is < 1)
@@ -101,8 +95,8 @@ public sealed record LoadProfile
             errors.Add($"totalMessages должен быть >= 1, получено {profile.TotalMessages}");
         if (profile.TotalPayloadBytes is < 1)
             errors.Add($"totalPayloadBytes должен быть >= 1, получено {profile.TotalPayloadBytes}");
-        if (profile.WriteMode == WriterWriteMode.WalEmit && string.IsNullOrWhiteSpace(profile.WalMessagePrefix))
-            errors.Add("walMessagePrefix не может быть пустым для режима WalEmit");
+        if (string.IsNullOrWhiteSpace(profile.WalMessagePrefix))
+            errors.Add("walMessagePrefix не может быть пустым");
 
         if (!profile.RunUntilStopped &&
             profile.TotalMessages is null &&

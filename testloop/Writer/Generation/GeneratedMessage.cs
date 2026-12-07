@@ -1,7 +1,7 @@
 namespace Writer.Generation;
 
 /// <summary>
-/// Сообщение тестовой нагрузки — строка таблицы outbox.messages.
+/// Сообщение тестовой нагрузки — сообщение кадра OBX v1.
 /// </summary>
 public sealed record GeneratedMessage(
     long Id,

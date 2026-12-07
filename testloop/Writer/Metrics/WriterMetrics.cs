@@ -13,7 +13,7 @@ public sealed class WriterMetrics
     /// </summary>
     public Counter MessagesWritten { get; } = Prometheus.Metrics.CreateCounter(
         "writer_messages_written_total",
-        "Сообщения, зафиксированные commit'ом в outbox.messages");
+        "Сообщения, зафиксированные commit'ом в WAL");
 
     /// <summary>
     /// UTF-8 байты body записанных сообщений (writer_bytes_written_total).

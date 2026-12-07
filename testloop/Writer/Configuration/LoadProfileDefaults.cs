@@ -44,18 +44,12 @@ public sealed class LoadProfileDefaults
     public int Parallelism { get; set; } = 4;
 
     /// <summary>
-    /// Сообщений в одном батче [1..5000]: одна транзакция INSERT+DELETE
-    /// (6 параметров на строку, лимит протокола 65535).
+    /// Сообщений в одном батче [1..5000]: одна транзакция записи одного кадра OBX v1.
     /// </summary>
     public int BatchSize { get; set; } = 100;
 
     /// <summary>
-    /// Режим записи батчей в PostgreSQL (InsertDelete или WalEmit).
-    /// </summary>
-    public WriterWriteMode WriteMode { get; set; } = WriterWriteMode.InsertDelete;
-
-    /// <summary>
-    /// Префикс сообщений pg_logical_emit_message для режима WalEmit.
+    /// Префикс логических WAL-сообщений прогона.
     /// </summary>
     public string WalMessagePrefix { get; set; } = "outbox";
 }

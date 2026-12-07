@@ -1,8 +1,14 @@
+using CdcOutbox.Core;
 using CdcOutbox.Core.Configuration;
+using CdcOutbox.Core.Kafka;
+using CdcOutbox.Core.Metrics;
+using CdcOutbox.Core.Processing;
+using CdcOutbox.Core.Replication;
 using Confluent.Kafka;
 using Confluent.Kafka.Admin;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Npgsql;
 
@@ -95,70 +101,52 @@ public sealed class IntegrationFixture : IDisposable
 
     public static string NewName() => $"it_{Guid.NewGuid():N}";
 
-    public static string NewSchemaName() => $"it_s_{Guid.NewGuid():N}";
+    public static OutboxMessage SingleByteMessage(string topic, long id) =>
+        CreateMessage(id, topic, [(byte)id], [(byte)id], DateTime.UtcNow);
 
-    public Task CreateSchemaAsync(string schema) => ExecuteAsync($"CREATE SCHEMA {schema}");
-
-    public Task CreateOutboxMessagesTableAsync(string schema) =>
-        ExecuteAsync(
-            "CREATE TABLE " + schema + ".messages (" +
-            "id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, " +
-            "topic varchar(255) NOT NULL, " +
-            "key bytea NOT NULL, " +
-            "body bytea NOT NULL, " +
-            "headers varchar NOT NULL, " +
-            "partition integer, " +
-            "producer_key varchar(255), " +
-            "created_at timestamptz NOT NULL DEFAULT now(), " +
-            "outbox_partition integer NOT NULL DEFAULT 0)");
-
-    public Task CreateExtraTableAsync(string schema, string table) =>
-        ExecuteAsync($"CREATE TABLE {schema}.{table} (id integer PRIMARY KEY, body text)");
-
-    public async Task InsertOutboxMessagesAsync(string schema, params OutboxInsert[] messages)
-    {
-        var values = new List<string>();
-        var arguments = new List<object?>();
-        foreach (var message in messages)
+    public static OutboxMessage CreateMessage(long id, string topic, byte[] key, byte[] body, DateTime createdAt) =>
+        new()
         {
-            var parameterBase = arguments.Count;
-            values.Add(
-                $"(${parameterBase + 1}, ${parameterBase + 2}, ${parameterBase + 3}, " +
-                $"${parameterBase + 4}, ${parameterBase + 5}, ${parameterBase + 6}, ${parameterBase + 7})");
-            arguments.Add(message.Topic);
-            arguments.Add(message.Key);
-            arguments.Add(message.Body);
-            arguments.Add(message.Headers);
-            arguments.Add(message.Partition);
-            arguments.Add(message.ProducerKey);
-            arguments.Add(message.CreatedAt.HasValue
-                ? DateTime.SpecifyKind(message.CreatedAt.Value, DateTimeKind.Utc)
-                : null);
-        }
+            Id = id,
+            Topic = topic,
+            Key = key,
+            Body = body,
+            Headers = "{}",
+            CreatedAt = createdAt,
+        };
 
-        // INSERT и DELETE — одной транзакцией, как Writer: сообщение живёт в WAL,
-        // таблица всегда пустая
-        await using var connection = await OpenConnectionAsync();
-        await using var transaction = await connection.BeginTransactionAsync();
-        await using (var command = CreateCommand(
-            $"INSERT INTO {schema}.messages (topic, key, body, headers, partition, producer_key, created_at) VALUES {string.Join(", ", values)}",
-            connection,
-            arguments.ToArray()))
-        {
-            await command.ExecuteNonQueryAsync();
-        }
+    public Task CreateEmptyPublicationAsync(string publicationName) =>
+        ExecuteAsync($"CREATE PUBLICATION {publicationName} WITH (publish = 'insert')");
 
-        await using (var command = new NpgsqlCommand($"DELETE FROM {schema}.messages", connection, transaction))
-        {
-            await command.ExecuteNonQueryAsync();
-        }
+    public Task EmitOutboxMessagesAsync(string prefix, params OutboxMessage[] messages) =>
+        ExecuteAsync("SELECT pg_logical_emit_message(true, $1, $2)", prefix, WalOutboxFrameCodec.Encode(messages));
 
-        await transaction.CommitAsync();
-    }
+    public OutboxSlotReader CreateReader(
+        string publicationName,
+        string prefix,
+        string slotName,
+        IOptions<ProcessorOptions> processorOptions,
+        ReplicationProgress progress,
+        OutboxMetrics metrics) =>
+        new(
+            BuildOptions<PostgresOptions>(PostgresOptions.ConfigurationSection),
+            Options.Create(new ReplicationOptions { SlotName = slotName, PublicationName = publicationName }),
+            Options.Create(new OutboxStorageOptions { WalMessagePrefix = prefix }),
+            processorOptions,
+            progress,
+            TimeProvider.System,
+            metrics,
+            NullLogger<OutboxSlotReader>.Instance);
 
-    public Task CreatePublicationAsync(string publicationName, string schema, IReadOnlyCollection<string> tables, string publish = "insert") =>
-        ExecuteAsync(
-            $"CREATE PUBLICATION {publicationName} FOR TABLE {string.Join(", ", tables.Select(table => $"{schema}.{table}"))} WITH (publish = '{publish}')");
+    public CheckpointStore CreateCheckpointStore(string slotName, string checkpointTopic) =>
+        new(
+            TransactionalProducer,
+            BuildOptions<KafkaOptions>(
+                KafkaOptions.ConfigurationSection,
+                (KafkaOptions.ConfigurationSection + ":CheckpointTopic", checkpointTopic)),
+            Options.Create(new ReplicationOptions { SlotName = slotName }),
+            TimeProvider.System,
+            NullLogger<CheckpointStore>.Instance);
 
     public Task CreateLogicalSlotAsync(string slotName, string plugin = "pgoutput", bool? failover = null) =>
         failover is null

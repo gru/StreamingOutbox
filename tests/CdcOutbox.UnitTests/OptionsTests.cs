@@ -20,9 +20,7 @@ public sealed class OptionsTests
         postgres.ConnectionString.ShouldBe(string.Empty);
         replication.SlotName.ShouldBe(string.Empty);
         replication.PublicationName.ShouldBe(string.Empty);
-        replication.Binary.ShouldBeFalse();
-        storage.Schema.ShouldBe("outbox");
-        storage.Table.ShouldBe("messages");
+        storage.WalMessagePrefix.ShouldBe("outbox");
         kafka.BootstrapServers.ShouldBe(string.Empty);
         kafka.EnableIdempotence.ShouldBeTrue();
         kafka.BatchNumMessages.ShouldBe(10000);
@@ -79,7 +77,7 @@ public sealed class OptionsTests
     public void FullyConfiguredOptions_PassDataAnnotationValidation()
     {
         var postgres = new PostgresOptions { ConnectionString = "Host=pg;Database=d;Username=u" };
-        var replication = new ReplicationOptions { SlotName = "outbox_slot", PublicationName = "outbox_publication" };
+        var replication = new ReplicationOptions { SlotName = "outbox_slot", PublicationName = "outbox_wal_publication" };
         var storage = new OutboxStorageOptions();
         var kafka = new KafkaOptions { BootstrapServers = "kafka1:9092,kafka2:9092,kafka3:9092" };
         var processor = new ProcessorOptions();
@@ -128,10 +126,9 @@ public sealed class OptionsTests
     [Fact]
     public void Required_Fields_FailValidation()
     {
-        RequiredError(new ReplicationOptions { SlotName = "", PublicationName = "outbox_publication" }).ShouldContain("SlotName");
+        RequiredError(new ReplicationOptions { SlotName = "", PublicationName = "outbox_wal_publication" }).ShouldContain("SlotName");
         RequiredError(new ReplicationOptions { SlotName = "outbox_slot", PublicationName = "" }).ShouldContain("PublicationName");
-        RequiredError(new OutboxStorageOptions { Schema = "" }).ShouldContain("Schema");
-        RequiredError(new OutboxStorageOptions { Table = "" }).ShouldContain("Table");
+        RequiredError(new OutboxStorageOptions { WalMessagePrefix = "" }).ShouldContain("WalMessagePrefix");
         RequiredError(new KafkaOptions { BootstrapServers = "" }).ShouldContain("BootstrapServers");
         RequiredError(new KafkaOptions { BootstrapServers = "kafka:9092", CheckpointTopic = "" }).ShouldContain("CheckpointTopic");
         RequiredError(new KafkaOptions { BootstrapServers = "kafka:9092", SecurityProtocol = "" }).ShouldContain("SecurityProtocol");

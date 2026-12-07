@@ -11,7 +11,7 @@ public sealed class DatabaseOptions
     public string Name { get; set; } = "outbox";
 
     /// <summary>
-    /// Роль записи: INSERT+DELETE в outbox.messages.
+    /// Роль записи: outbox.emit_frame.
     /// </summary>
     public string Username { get; set; } = "sys_writer";
 

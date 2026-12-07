@@ -8,7 +8,7 @@
 
 - `src/CdcOutbox.Host/Program.cs` — ASP-часть (health checks, `/metrics`), `ShutdownTimeout`, вызов `AddCdcOutbox`.
 - `src/CdcOutbox.Core/CdcOutboxServiceCollectionExtensions.cs` — **главная карта кода**: вся DI-регистрация в одном методе; выписать, кто singleton, кто scoped (период лидерства), какие интерфейсы во что резолвятся — инвентарь для всех следующих пунктов.
-- `src/CdcOutbox.Core/Configuration/` — options-классы: пути секций, валидация, нормализация идентификаторов.
+- `src/CdcOutbox.Core/Configuration/` — options-классы: пути секций, DataAnnotations-валидация, валидатор строки подключения.
 
 ## 2. Оболочка лидерства
 
@@ -21,14 +21,14 @@
 
 ## 3. Ядро конвейера
 
-Порядок: `OutboxProcessor` → `ReplicationProgress` → `IOutboxSlotReader`/`OutboxSlotReader` → `OutboxRowParser` + `OutboxColumnPlan` → `OutboxMessage`.
+Порядок: `OutboxProcessor` → `ReplicationProgress` → `IOutboxSlotReader`/`OutboxSlotReader` → `WalOutboxFrameCodec` → `OutboxMessage`.
 
 - `src/CdcOutbox.Core/Processing/OutboxProcessor.cs` — bounded-канал (`QueueCapacity`) как backpressure; сбой публикации отменяет чтение связанным CTS — смотреть на утечку незаблюдаемых задач.
 - `src/CdcOutbox.Core/Processing/ReplicationProgress.cs` — монотонность `MarkRead`/`MarkDelivered`/`MarkCheckpointed` (Interlocked-max); `MarkDelivered` только при полном успехе батча.
-- `src/CdcOutbox.Core/Replication/OutboxSlotReader.cs` — буферизация до `CommitMessage` (LSN коммита известен только там); graceful stop — разрыв стрима **после** завершающего handshake (грабля Npgsql: `SendStatusUpdate` работает только пока операция репликации активна).
+- `src/CdcOutbox.Core/Replication/OutboxSlotReader.cs` — буферизация до `CommitMessage` (LSN коммита известен только там); декодируются только транзакционные логические WAL-сообщения с префиксом `WalMessagePrefix`, данные каждого сообщения вычитываются из стрима полностью, прочие пропускаются; graceful stop — разрыв стрима **после** завершающего handshake (грабля Npgsql: `SendStatusUpdate` работает только пока операция репликации активна).
 - `src/CdcOutbox.Core/Replication/ReadingIssue.cs` — классификация ошибок чтения: терминальная только инвалидированный слот, остальное транзиентное.
-- `src/CdcOutbox.Core/Replication/OutboxRowParser.cs` + `OutboxColumnPlan.cs` — план колонок строится один раз на relation; спан-парсинг; `ParseBinary` по OID; на сообщение аллоцируются только `OutboxMessage` и байты Key/Body.
-- `src/CdcOutbox.Core/OutboxMessage.cs` — внутреннее представление строки outbox.
+- `src/CdcOutbox.Core/Replication/WalOutboxFrameCodec.cs` — кодек кадра OBX v1 (big-endian, поля с int32-длиной); на сообщение аллоцируются только `OutboxMessage`, строки UTF-8 и байты Key/Body; любой дефект кадра — `FormatException`.
+- `src/CdcOutbox.Core/OutboxMessage.cs` — внутреннее представление сообщения outbox (поля кадра).
 
 ## 4. Публикация и контрольные точки
 
@@ -46,6 +46,6 @@
 
 - `src/CdcOutbox.Core/Processing/OutboxStartupChecks.cs` — порядок в `RunAllAsync` (выполняет только лидер): верификация topic → чтение checkpoint → согласование **до** создания слота → предохранитель `pg_is_in_recovery` → идемпотентное обеспечение слота → publication.
 - `src/CdcOutbox.Core/Replication/OutboxSlotProvisioner.cs` — создание (pgoutput, failover=true) vs существующий (плагин жёстко, failover → WARN); гонка параллельного создания 42710 → перевалидация.
-- `src/CdcOutbox.Core/Replication/PublicationVerifier.cs` + `src/CdcOutbox.Core/Kafka/CheckpointTopicVerifier.cs` — pubinsert и вхождение outbox-таблицы; наличие topic по имени.
+- `src/CdcOutbox.Core/Replication/PublicationVerifier.cs` + `src/CdcOutbox.Core/Kafka/CheckpointTopicVerifier.cs` — существование publication (состав не проверяется — источник событий логические сообщения); наличие topic по имени.
 - `src/CdcOutbox.Core/Processing/CheckpointReconciler.cs` — «пересоздание запрещено», пустой `confirmed_flush`, опережение checkpoint'ом → WARN и продолжение.
 - Терминальные расхождения → `StartupCheckException` → остановка хоста — пройти каждый путь.

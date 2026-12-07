@@ -1,5 +1,3 @@
-using Writer.Configuration;
-
 namespace Writer.Contracts;
 
 /// <summary>
@@ -50,17 +48,12 @@ public sealed class RunSpec
     public int? Parallelism { get; set; }
 
     /// <summary>
-    /// Сообщений в одном батче [1..5000] (одна транзакция INSERT+DELETE).
+    /// Сообщений в одном батче [1..5000] (одна транзакция записи одного кадра OBX v1).
     /// </summary>
     public int? BatchSize { get; set; }
 
     /// <summary>
-    /// Режим записи батчей; null — взять дефолт из конфигурации.
-    /// </summary>
-    public WriterWriteMode? WriteMode { get; set; }
-
-    /// <summary>
-    /// Префикс сообщений pg_logical_emit_message для режима WalEmit; null — взять дефолт из конфигурации.
+    /// Префикс логических WAL-сообщений прогона; null — взять дефолт из конфигурации.
     /// </summary>
     public string? WalMessagePrefix { get; set; }
 }

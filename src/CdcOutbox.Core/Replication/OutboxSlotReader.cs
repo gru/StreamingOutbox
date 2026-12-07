@@ -29,11 +29,7 @@ public sealed class OutboxSlotReader(
     private readonly string _connectionString = postgresOptions.Value.ConnectionString;
     private readonly string _slotName = replicationOptions.Value.SlotName;
     private readonly string _publicationName = replicationOptions.Value.PublicationName;
-    private readonly bool _binary = replicationOptions.Value.Binary;
-    private readonly bool _usesWalMessages = storageOptions.Value.Mode == OutboxStorageMode.WalMessages;
     private readonly string _walMessagePrefix = storageOptions.Value.WalMessagePrefix.Trim();
-    private readonly string _schema = NormalizeIdentifier(storageOptions.Value.Schema);
-    private readonly string _table = NormalizeIdentifier(storageOptions.Value.Table);
     private readonly TimeSpan _flushInterval = TimeSpan.FromSeconds(processorOptions.Value.CheckpointIntervalSeconds);
     private readonly TimeSpan _finalCheckpointWait = TimeSpan.FromSeconds(processorOptions.Value.FinalCheckpointWaitSeconds);
 
@@ -44,11 +40,7 @@ public sealed class OutboxSlotReader(
         await connection.Open(cancellationToken);
 
         var slot = new PgOutputReplicationSlot(_slotName);
-        var options = new PgOutputReplicationOptions(
-            _publicationName,
-            PgOutputProtocolVersion.V1,
-            binary: _binary ? true : null,
-            messages: _usesWalMessages ? true : null);
+        var options = new PgOutputReplicationOptions(_publicationName, PgOutputProtocolVersion.V1, messages: true);
 
         // отдельный CancellationToken для graceful остановки репликации с flush чекпоинтов в kafka
         using var streamCts = new CancellationTokenSource();
@@ -58,8 +50,6 @@ public sealed class OutboxSlotReader(
         using var flushCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var flushing = FlushCheckpointAsync(connection, flushCts.Token);
 
-        var plans = new Dictionary<uint, OutboxColumnPlan>();
-        var warnedRelations = new HashSet<string>(StringComparer.Ordinal);
         var transactionMessages = new List<OutboxMessage>();
         var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var stopRegistration = cancellationToken.Register(
@@ -102,9 +92,6 @@ public sealed class OutboxSlotReader(
                 progress.MarkRead((ulong)message.WalEnd);
                 switch (message)
                 {
-                    case InsertMessage insert:
-                        await TryReadInsertAsync(insert, plans, warnedRelations, transactionMessages, cancellationToken);
-                        break;
                     case LogicalDecodingMessage logical:
                         await TryReadLogicalMessageAsync(logical, transactionMessages, cancellationToken);
                         break;
@@ -133,15 +120,6 @@ public sealed class OutboxSlotReader(
         }
     }
 
-    internal static string NormalizeIdentifier(string identifier) => identifier.Trim().ToLowerInvariant();
-
-    internal static bool IsOutboxRelation(string? @namespace, string? relationName, string schema, string table) =>
-        string.Equals(@namespace, schema, StringComparison.Ordinal)
-        && string.Equals(relationName, table, StringComparison.Ordinal);
-
-    internal static string FindForeignRelationWarning(string @namespace, string relationName, string publicationName) =>
-        $"В поток слота попала вставка чужой таблицы {@namespace}.{relationName} — проверь состав публикации '{publicationName}': кроме таблицы outbox (publish='insert') она ничего не должна публиковать.";
-
     internal static ReadingIssue FindReadingIssue(Exception exception) => exception switch
     {
         PostgresException { SqlState: PostgresErrorCodes.UndefinedObject } =>
@@ -157,7 +135,7 @@ public sealed class OutboxSlotReader(
         NpgsqlException or IOException =>
             new(false, "Сетевая ошибка или недоступность PostgreSQL — повторное подключение после паузы."),
         FormatException or InvalidOperationException =>
-            new(false, "Ошибка декодирования строки outbox — структура таблицы не соответствует ожидаемым колонкам; сообщение будет перечитано с той же позиции."),
+            new(false, "Ошибка декодирования кадра логических WAL-сообщений — битый кадр OBX; сообщение будет перечитано с той же позиции."),
         _ => new(false, "Неожиданная ошибка чтения слота."),
     };
 
@@ -303,192 +281,12 @@ public sealed class OutboxSlotReader(
         }
     }
 
-    private async Task TryReadInsertAsync(
-        InsertMessage insert,
-        Dictionary<uint, OutboxColumnPlan> plans,
-        HashSet<string> warnedRelations,
-        List<OutboxMessage> transactionMessages,
-        CancellationToken cancellationToken)
-    {
-        var relation = insert.Relation;
-        if (!IsOutboxRelation(relation.Namespace, relation.RelationName, _schema, _table))
-        {
-            await ConsumeTupleAsync(insert.NewRow, cancellationToken);
-            if (warnedRelations.Add($"{relation.Namespace}.{relation.RelationName}"))
-            {
-                logger.LogWarning(
-                    "{Warning}",
-                    FindForeignRelationWarning(relation.Namespace, relation.RelationName, _publicationName));
-            }
-
-            return;
-        }
-
-        if (!plans.TryGetValue(relation.RelationId, out var plan))
-        {
-            var columnNames = new string[relation.Columns.Count];
-            var dataTypeIds = new uint[relation.Columns.Count];
-            for (var i = 0; i < relation.Columns.Count; i++)
-            {
-                columnNames[i] = relation.Columns[i].ColumnName;
-                dataTypeIds[i] = relation.Columns[i].DataTypeId;
-            }
-
-            plan = OutboxRowParser.BuildColumnPlan(columnNames, dataTypeIds);
-            if (_binary)
-            {
-                OutboxRowParser.EnsureBinaryTypes(plan, columnNames);
-            }
-
-            plans.Add(relation.RelationId, plan);
-        }
-
-        if (_binary)
-        {
-            await ReadBinaryInsertAsync(insert, relation, plan, transactionMessages, cancellationToken);
-        }
-        else
-        {
-            await ReadTextInsertAsync(insert, relation, plan, transactionMessages, cancellationToken);
-        }
-    }
-
-    private static async Task ReadTextInsertAsync(
-        InsertMessage insert,
-        RelationMessage relation,
-        OutboxColumnPlan plan,
-        List<OutboxMessage> transactionMessages,
-        CancellationToken cancellationToken)
-    {
-        string? id = null;
-        string? topic = null;
-        string? key = null;
-        string? body = null;
-        string? headers = null;
-        string? partition = null;
-        string? producerKey = null;
-        string? createdAt = null;
-
-        var index = 0;
-        await foreach (var value in insert.NewRow)
-        {
-            var slot = plan.Slots[index++];
-            if (slot == OutboxColumnSlot.Ignored)
-            {
-                continue;
-            }
-
-            if (value.Kind == TupleDataKind.Null)
-            {
-                continue;
-            }
-
-            if (value.Kind != TupleDataKind.TextValue)
-            {
-                throw UnexpectedValueKind(relation, index, value.Kind, "текст");
-            }
-
-            var text = await value.Get<string>(cancellationToken);
-            switch (slot)
-            {
-                case OutboxColumnSlot.Id: id = text; break;
-                case OutboxColumnSlot.Topic: topic = text; break;
-                case OutboxColumnSlot.Key: key = text; break;
-                case OutboxColumnSlot.Body: body = text; break;
-                case OutboxColumnSlot.Headers: headers = text; break;
-                case OutboxColumnSlot.Partition: partition = text; break;
-                case OutboxColumnSlot.ProducerKey: producerKey = text; break;
-                case OutboxColumnSlot.CreatedAt: createdAt = text; break;
-            }
-        }
-
-        var message = OutboxRowParser.Parse(id, topic, key, body, headers, partition, producerKey, createdAt);
-        transactionMessages.Add(message);
-    }
-
-    private static async Task ReadBinaryInsertAsync(
-        InsertMessage insert,
-        RelationMessage relation,
-        OutboxColumnPlan plan,
-        List<OutboxMessage> transactionMessages,
-        CancellationToken cancellationToken)
-    {
-        byte[]? id = null;
-        byte[]? topic = null;
-        byte[]? key = null;
-        byte[]? body = null;
-        byte[]? headers = null;
-        byte[]? partition = null;
-        byte[]? producerKey = null;
-        byte[]? createdAt = null;
-
-        var index = 0;
-        await foreach (var value in insert.NewRow)
-        {
-            var slot = plan.Slots[index++];
-            if (slot == OutboxColumnSlot.Ignored)
-            {
-                continue;
-            }
-
-            if (value.Kind == TupleDataKind.Null)
-            {
-                continue;
-            }
-
-            if (value.Kind != TupleDataKind.BinaryValue)
-            {
-                throw UnexpectedValueKind(relation, index, value.Kind, "бинарное представление");
-            }
-
-            var bytes = await ReadBinaryValueAsync(value, cancellationToken);
-            switch (slot)
-            {
-                case OutboxColumnSlot.Id: id = bytes; break;
-                case OutboxColumnSlot.Topic: topic = bytes; break;
-                case OutboxColumnSlot.Key: key = bytes; break;
-                case OutboxColumnSlot.Body: body = bytes; break;
-                case OutboxColumnSlot.Headers: headers = bytes; break;
-                case OutboxColumnSlot.Partition: partition = bytes; break;
-                case OutboxColumnSlot.ProducerKey: producerKey = bytes; break;
-                case OutboxColumnSlot.CreatedAt: createdAt = bytes; break;
-            }
-        }
-
-        var message = OutboxRowParser.ParseBinary(id, topic, key, body, headers, partition, producerKey, createdAt);
-        transactionMessages.Add(message);
-    }
-
-    private static FormatException UnexpectedValueKind(RelationMessage relation, int index, TupleDataKind actualKind, string expected)
-    {
-        return new FormatException(
-            $"Колонка {relation.Columns[index - 1].ColumnName}: значение пришло видом {actualKind}, ожидается {expected}.");
-    }
-
-    private static async Task<byte[]> ReadBinaryValueAsync(ReplicationValue value, CancellationToken cancellationToken)
-    {
-        var bytes = new byte[value.Length];
-        await using var stream = value.GetStream();
-        await stream.ReadExactlyAsync(bytes, cancellationToken);
-        return bytes;
-    }
-
-    private static async Task ConsumeTupleAsync(ReplicationTuple tuple, CancellationToken cancellationToken)
-    {
-        // значения кортежа читаются из стрима лениво, при переборе: полностью
-        // вычитываем, иначе его байты сломают разбор следующих сообщений
-        await foreach (var _ in tuple.WithCancellation(cancellationToken))
-        {
-        }
-    }
-
     private async Task TryReadLogicalMessageAsync(
         LogicalDecodingMessage logical,
         List<OutboxMessage> transactionMessages,
         CancellationToken cancellationToken)
     {
-        var shouldDecode = _usesWalMessages
-            && logical.Flags == 1
+        var shouldDecode = logical.Flags == 1
             && string.Equals(logical.Prefix, _walMessagePrefix, StringComparison.Ordinal);
 
         // данные LogicalDecodingMessage всегда необходимо полностью вычитать из стрима Npgsql,

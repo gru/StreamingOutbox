@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Ручной повторный запуск идемпотентной инициализации БД (роли, БД outbox,
-# таблица outbox.messages, synchronized_standby_slots). Безопасен при
+# функции записи WAL-сообщений, synchronized_standby_slots). Безопасен при
 # повторном вызове. ОБЯЗАТЕЛЕН после каждой смены primary (failover/switchover):
 # synchronized_standby_slots пишется через ALTER SYSTEM локально в
 # postgresql.auto.conf текущего лидера (AGENTS.md «Failover-слот»).

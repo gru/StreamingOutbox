@@ -19,17 +19,15 @@ public sealed class GracefulStopTests(IntegrationFixture fixture)
     [Fact]
     public async Task Stop_WaitsFinalCheckpointAndConfirmsSlotBeforeClosing()
     {
-        var schema = IntegrationFixture.NewSchemaName();
-        await fixture.CreateSchemaAsync(schema);
-        await fixture.CreateOutboxMessagesTableAsync(schema);
         var publicationName = IntegrationFixture.NewName();
-        await fixture.CreatePublicationAsync(publicationName, schema, new[] { "messages" });
+        await fixture.CreateEmptyPublicationAsync(publicationName);
         var slotName = IntegrationFixture.NewName();
         await fixture.CreateLogicalSlotAsync(slotName);
         var checkpointTopic = IntegrationFixture.NewName();
         await fixture.CreateTopicAsync(checkpointTopic);
         var eventsTopic = IntegrationFixture.NewName();
         await fixture.CreateTopicAsync(eventsTopic, partitions: 3);
+        var prefix = IntegrationFixture.NewName();
 
         var registry = new CollectorRegistry();
         var metrics = new OutboxMetrics(registry, slotName);
@@ -44,8 +42,8 @@ public sealed class GracefulStopTests(IntegrationFixture fixture)
             QueueCapacity = 16,
             FinalCheckpointWaitSeconds = 15,
         });
-        var reader = CreateReader(schema, publicationName, slotName, processorOptions, progress, metrics);
-        var checkpointStore = CreateCheckpointStore(slotName, checkpointTopic);
+        var reader = fixture.CreateReader(publicationName, prefix, slotName, processorOptions, progress, metrics);
+        var checkpointStore = fixture.CreateCheckpointStore(slotName, checkpointTopic);
         var publisher = new OutboxPublisher(
             fixture.TransactionalProducer,
             processorOptions,
@@ -62,18 +60,16 @@ public sealed class GracefulStopTests(IntegrationFixture fixture)
         var publishing = publisher.PublishAsync(channel.Reader, publisherCts.Token);
 
         // первый батч: checkpoint сохраняется немедленно и подтверждается живым циклом
-        await fixture.InsertOutboxMessagesAsync(
-            schema,
-            new OutboxInsert(eventsTopic, new byte[] { 0x01 }, new byte[] { 0x01 }, CreatedAt: DateTime.UtcNow),
-            new OutboxInsert(eventsTopic, new byte[] { 0x02 }, new byte[] { 0x02 }, CreatedAt: DateTime.UtcNow));
+        await fixture.EmitOutboxMessagesAsync(
+            prefix,
+            IntegrationFixture.SingleByteMessage(eventsTopic, 1),
+            IntegrationFixture.SingleByteMessage(eventsTopic, 2));
         fixture.ConsumeTopic(eventsTopic, expected: 2, idleWindow: TimeSpan.FromSeconds(2));
         var firstCheckpoint = await Wait.UntilCheckpointAsync(checkpointStore);
         firstCheckpoint.ShouldNotBeNull();
 
         // второй батч: его прогресс подтверждается только финальным сохранением
-        await fixture.InsertOutboxMessagesAsync(
-            schema,
-            new OutboxInsert(eventsTopic, new byte[] { 0x03 }, new byte[] { 0x03 }, CreatedAt: DateTime.UtcNow));
+        await fixture.EmitOutboxMessagesAsync(prefix, IntegrationFixture.SingleByteMessage(eventsTopic, 3));
         fixture.ConsumeTopic(eventsTopic, expected: 3, idleWindow: TimeSpan.FromSeconds(2));
         var delivered = await Wait.UntilAsync(
             async () => (await MetricsExport.ExportAsync(registry))
@@ -100,34 +96,4 @@ public sealed class GracefulStopTests(IntegrationFixture fixture)
         }, TimeSpan.FromSeconds(30));
         confirmed.ShouldBeTrue();
     }
-
-    private OutboxSlotReader CreateReader(
-        string schema,
-        string publicationName,
-        string slotName,
-        IOptions<ProcessorOptions> processorOptions,
-        ReplicationProgress progress,
-        OutboxMetrics metrics) =>
-        new(
-            fixture.BuildOptions<PostgresOptions>(PostgresOptions.ConfigurationSection),
-            Options.Create(new ReplicationOptions { SlotName = slotName, PublicationName = publicationName }),
-            fixture.BuildOptions<OutboxStorageOptions>(
-                OutboxStorageOptions.ConfigurationSection,
-                (OutboxStorageOptions.ConfigurationSection + ":Schema", schema),
-                (OutboxStorageOptions.ConfigurationSection + ":Table", "messages")),
-            processorOptions,
-            progress,
-            TimeProvider.System,
-            metrics,
-            NullLogger<OutboxSlotReader>.Instance);
-
-    private CheckpointStore CreateCheckpointStore(string slotName, string checkpointTopic) =>
-        new(
-            fixture.TransactionalProducer,
-            fixture.BuildOptions<KafkaOptions>(
-                KafkaOptions.ConfigurationSection,
-                (KafkaOptions.ConfigurationSection + ":CheckpointTopic", checkpointTopic)),
-            Options.Create(new ReplicationOptions { SlotName = slotName }),
-            TimeProvider.System,
-            NullLogger<CheckpointStore>.Instance);
 }

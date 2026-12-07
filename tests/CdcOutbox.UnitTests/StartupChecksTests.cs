@@ -95,78 +95,20 @@ public sealed class StartupChecksTests
     }
 
     [Fact]
-    public void FindPublicationIssue_MissingPublication_NamesPublicationAndExpectedConfiguration()
+    public void FindPublicationIssue_MissingPublication_NamesPublicationAndEmptyPublicationHint()
     {
-        var state = new PublicationState(false, false, false, false, false, false);
-
-        var issue = PublicationVerifier.FindPublicationIssue(state, "outbox_publication", "outbox", "messages");
+        var issue = PublicationVerifier.FindPublicationIssue(false, "outbox_wal_publication");
 
         issue.ShouldNotBeNull();
-        issue.ShouldContain("outbox_publication");
-        issue.ShouldContain("publish='insert'");
-        issue.ShouldContain("outbox.messages");
+        issue.ShouldContain("outbox_wal_publication");
+        issue.ShouldContain("CREATE PUBLICATION outbox_wal_publication");
+        issue.ShouldContain("пустую publication");
     }
 
     [Fact]
-    public void FindPublicationIssue_InsertsDisabled_NamesInsertRequirement()
+    public void FindPublicationIssue_ExistingPublication_ReturnsNull()
     {
-        var state = new PublicationState(true, false, false, false, false, true);
-
-        var issue = PublicationVerifier.FindPublicationIssue(state, "outbox_publication", "outbox", "messages");
-
-        issue.ShouldNotBeNull();
-        issue.ShouldContain("INSERT");
-        issue.ShouldContain("outbox_publication");
-    }
-
-    [Fact]
-    public void FindExtraOperationsWarning_ExtraOpsPublished_ReturnsWarningNamingPublication()
-    {
-        var state = new PublicationState(true, true, true, false, false, true);
-
-        var warning = PublicationVerifier.FindExtraOperationsWarning(state, "outbox_publication");
-
-        warning.ShouldNotBeNull();
-        warning.ShouldContain("outbox_publication");
-        warning.ShouldContain("pubupdate=t");
-        warning.ShouldContain("pubdelete=f");
-    }
-
-    [Fact]
-    public void FindExtraOperationsWarning_TruncateOnly_ReturnsWarning()
-    {
-        var state = new PublicationState(true, true, false, false, true, true);
-
-        PublicationVerifier.FindExtraOperationsWarning(state, "outbox_publication")
-            .ShouldNotBeNull().ShouldContain("pubtruncate=t");
-    }
-
-    [Fact]
-    public void FindExtraOperationsWarning_InsertOnly_ReturnsNull()
-    {
-        var state = new PublicationState(true, true, false, false, false, true);
-
-        PublicationVerifier.FindExtraOperationsWarning(state, "outbox_publication").ShouldBeNull();
-    }
-
-    [Fact]
-    public void FindPublicationIssue_TableMissing_NamesTableAndPublication()
-    {
-        var state = new PublicationState(true, true, false, false, false, false);
-
-        var issue = PublicationVerifier.FindPublicationIssue(state, "outbox_publication", "outbox", "messages");
-
-        issue.ShouldNotBeNull();
-        issue.ShouldContain("outbox.messages");
-        issue.ShouldContain("outbox_publication");
-    }
-
-    [Fact]
-    public void FindPublicationIssue_ContractPublication_ReturnsNull()
-    {
-        var state = new PublicationState(true, true, false, false, false, true);
-
-        PublicationVerifier.FindPublicationIssue(state, "outbox_publication", "outbox", "messages").ShouldBeNull();
+        PublicationVerifier.FindPublicationIssue(true, "outbox_wal_publication").ShouldBeNull();
     }
 
     [Fact]
