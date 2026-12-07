@@ -45,6 +45,12 @@ CREATE PUBLICATION outbox_wal_publication WITH (publish = 'insert');
 - publication пустая: логическим сообщениям достаточно её существования, состав publication сервису безразличен. Создаёт инициализация/миграции, а не сервис: `CREATE PUBLICATION` требует `CREATE` на БД — у роли сервиса таких прав нет.
 - Формат кадра (OBX v1) — AGENTS.md «Контракты данных». На стенде упаковку кадра и запись выполняют SECURITY DEFINER-функции `outbox.emit_frame(bytea, text)` и `outbox.emit_message(...)` (`infrastructure/postgres/init/04-wal-messages.sql`): пишущей стороне достаточно `EXECUTE` на них, права на последовательность идентификаторов не нужны.
 
+### Heartbeat
+
+В простое событиям неоткуда взяться — а без событий не сохраняется checkpoint и не подтверждается позиция слота: WAL копится, failover-слот перестаёт синхронизироваться на standby. Поэтому активный экземпляр сам, всегда по таймеру — каждые `CdcOutbox:Processor:HeartbeatIntervalSeconds` — отправляет heartbeat: транзакционное логическое WAL-сообщение с префиксом `<WalMessagePrefix>-heartbeat-<slot>` — по умолчанию `outbox-heartbeat-<slot>`, одно семейство с префиксом кадров (`pg_logical_emit_message(true, …)` через обычное соединение к primary; прав сверх указанных ниже не нужно).
+
+Heartbeat идёт тем же конвейером, что и события, но не публикуется в Kafka: позиция его транзакции считается доставленной, сохраняется в `cdc-checkpoints` и подтверждается слоту. В топиках событий его нет. Контракт — AGENTS.md «Контракты данных» → «Heartbeat».
+
 ### Слот создаёт сервис
 
 Failover-слот (`pgoutput`, `failover => true`) сервис создаёт сам при первом старте идемпотентно так как позиция слота — состояние доставки, и его жизненный цикл согласован с хранением контрольных точек (checkpoint).
@@ -55,7 +61,7 @@ Failover-слот (`pgoutput`, `failover => true`) сервис создаёт �
 
 | Роль | Права | Зачем |
 |---|---|---|
-| `sys_replication` — outbox-сервис | `LOGIN`, `REPLICATION`; `CONNECT` на БД `outbox` | чтение слота и создание failover-слота; стартовые проверки читают только каталоги |
+| `sys_replication` — outbox-сервис | `LOGIN`, `REPLICATION`; `CONNECT` на БД `outbox` | чтение слота, создание failover-слота и отправка heartbeat; стартовые проверки читают только каталоги |
 | `sys_writer` — пишущая сторона | `CONNECT` на БД `outbox`; `USAGE` на схему `outbox`; `EXECUTE` на `outbox.emit_frame`/`outbox.emit_message` | запись сообщений в WAL; идентификатор выдаёт функция с правами владельца — прав на таблицы и последовательности не нужно |
 | `sys_monitor` — postgres-exporter | `pg_monitor`; `CONNECT` на БД `outbox` | чтение статистики кластера |
 
@@ -67,7 +73,7 @@ CREATE ROLE sys_replication LOGIN
 GRANT CONNECT ON DATABASE outbox TO sys_replication;
 ```
 
-`SELECT` на какие-либо таблицы не требуется: стриминг pgoutput читает сообщения через слот, а не SQL-запросом. `SUPERUSER` не нужен. PUBLIC ничего не получает: `USAGE` на схему `outbox` у PUBLIC отозван, `EXECUTE` на функциях записи — только у `sys_writer`.
+`SELECT` на какие-либо таблицы не требуется: стриминг pgoutput читает сообщения через слот, а не SQL-запросом, heartbeat отправляется встроенной `pg_logical_emit_message` (без грантов). `SUPERUSER` не нужен. PUBLIC ничего не получает: `USAGE` на схему `outbox` у PUBLIC отозван, `EXECUTE` на функциях записи — только у `sys_writer`.
 
 ## Kafka
 
@@ -77,7 +83,7 @@ GRANT CONNECT ON DATABASE outbox TO sys_replication;
 
 ### Служебный топик `cdc-checkpoints`
 
-Durable-checkpoint — подтверждённая позиция доставки (LSN): сервис сохраняет её в `cdc-checkpoints` после подтверждённой записи батча в Kafka и лишь затем подтверждает позицию слота. Checkpoint пишется одной транзакцией с батчем событий и считается сохранённым после её commit. На этом же топике арбитраж пары Active-Passive: контрольная consumer group, владение единственной партицией = лидерство.
+Durable-checkpoint — подтверждённая позиция доставки (LSN): сервис сохраняет её в `cdc-checkpoints` после подтверждённой записи батча в Kafka и лишь затем подтверждает позицию слота. Checkpoint пишется одной транзакцией с батчем событий и считается сохранённым после её commit. В простое, без событий, checkpoint продвигают heartbeat'ы (раздел «Heartbeat»). На этом же топике арбитраж пары Active-Passive: контрольная consumer group, владение единственной партицией = лидерство.
 
 Одного топика достаточно для работы нескольких сервисов, обрабатывающих несколько слотов: значения слотов изолирует ключ записи (имя слота), а арбитраж каждого слота ведёт собственная контрольная группа `cdc-outbox-<slot>` — слоты друг другу не мешают.
 

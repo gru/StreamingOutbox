@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # integration-delivery.sh — приёмочный харнесс доставки.
 # Живой end-to-end прогон конвейера
-# outbox -> Kafka: запись -> вердикт -> рестарт-продолжение ->
-# отказ-восстановление (PG failover, отказ одного брокера, полный outage
-# Kafka; при поднятой паре cdc-outbox-2 — failover Active-Passive) ->
-# полный health-check.
+# outbox -> Kafka: запись -> вердикт -> heartbeat в простое ->
+# рестарт-продолжение -> отказ-восстановление (PG failover, отказ одного
+# брокера, полный outage Kafka; при поднятой паре cdc-outbox-2 — failover
+# Active-Passive) -> полный health-check.
 #
 # Использование: scripts/test/integration-delivery.sh
 # Предусловия: стенд поднят (scripts/stand.sh up), cdc-outbox-1 активен.
@@ -381,6 +381,44 @@ PY
   fi
 else
   bad "T2b: не удалось зарезервировать id (nextval)"
+fi
+
+# =========================================================================
+section "T2c. Heartbeat: простой двигает checkpoint и confirmed_flush (событий нет)"
+
+# После T2b Writer ничего не пишет: позицию слота продвигают только
+# heartbeat'ы активного экземпляра (AGENTS.md «Контракты данных» → «Heartbeat»).
+# Интервал берётся из env экземпляра, чтобы пауза не разъезжалась с конфигурацией.
+HB_INTERVAL=$(docker compose exec -T cdc-outbox-1 printenv CDCOUTBOX__PROCESSOR__HEARTBEATINTERVALSECONDS 2>/dev/null | tr -d '[:space:]')
+case "${HB_INTERVAL}" in ''|*[!0-9]*) HB_INTERVAL=10 ;; esac
+HB_M="${M1}"
+[ "$(is_active2)" = "1" ] && HB_M="${M2}"
+hb_flush_before=$(db_value "SELECT confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name='outbox_slot'")
+hb_sent_before=$(metrics_value "${HB_M}" 'outbox_processor_sent_messages_total')
+hb_count_before=$(metrics_value "${HB_M}" 'outbox_heartbeats_total')
+info "пауза $(( HB_INTERVAL * 2 + 10 ))с без нагрузки (heartbeat каждые ${HB_INTERVAL}с; метрики ${HB_M})"
+sleep $(( HB_INTERVAL * 2 + 10 ))
+hb_flush_after=$(db_value "SELECT confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name='outbox_slot'")
+hb_sent_after=$(metrics_value "${HB_M}" 'outbox_processor_sent_messages_total')
+hb_count_after=$(metrics_value "${HB_M}" 'outbox_heartbeats_total')
+
+if [ -n "${hb_flush_before}" ] && [ -n "${hb_flush_after}" ] \
+  && [ "$(db_value "SELECT pg_wal_lsn_diff('${hb_flush_after}'::pg_lsn, '${hb_flush_before}'::pg_lsn) > 0")" = "t" ]; then
+  ok "T2c: confirmed_flush слота вырос в простое (${hb_flush_before} -> ${hb_flush_after})"
+else
+  bad "T2c: confirmed_flush не вырос в простое ('${hb_flush_before:-?}' -> '${hb_flush_after:-?}')"
+fi
+
+if [ -n "${hb_count_after}" ] && num_gt "${hb_count_after}" "${hb_count_before:-0}"; then
+  ok "T2c: outbox_heartbeats_total растёт (${hb_count_before:-0} -> ${hb_count_after})"
+else
+  bad "T2c: outbox_heartbeats_total не растёт ('${hb_count_before:-<нет серии>}' -> '${hb_count_after:-<нет серии>}')"
+fi
+
+if [ -n "${hb_sent_before}" ] && [ "${hb_sent_after}" = "${hb_sent_before}" ]; then
+  ok "T2c: heartbeat не публикуется в Kafka (sent_messages_total без роста: ${hb_sent_after})"
+else
+  bad "T2c: sent_messages_total изменился в простое ('${hb_sent_before:-?}' -> '${hb_sent_after:-?}')"
 fi
 
 # =========================================================================

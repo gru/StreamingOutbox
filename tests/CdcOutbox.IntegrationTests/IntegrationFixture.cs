@@ -127,16 +127,34 @@ public sealed class IntegrationFixture : IDisposable
         string slotName,
         IOptions<ProcessorOptions> processorOptions,
         ReplicationProgress progress,
-        OutboxMetrics metrics) =>
-        new(
-            BuildOptions<PostgresOptions>(PostgresOptions.ConfigurationSection),
+        OutboxMetrics metrics)
+    {
+        var postgresOptions = BuildOptions<PostgresOptions>(PostgresOptions.ConfigurationSection);
+        var storageOptions = Options.Create(new OutboxStorageOptions { WalMessagePrefix = prefix });
+        return new OutboxSlotReader(
+            postgresOptions,
             Options.Create(new ReplicationOptions { SlotName = slotName, PublicationName = publicationName }),
-            Options.Create(new OutboxStorageOptions { WalMessagePrefix = prefix }),
+            storageOptions,
             processorOptions,
+            CreateHeartbeat(slotName, storageOptions, processorOptions, postgresOptions),
             progress,
             TimeProvider.System,
             metrics,
             NullLogger<OutboxSlotReader>.Instance);
+    }
+
+    public OutboxHeartbeatEmitter CreateHeartbeat(
+        string slotName,
+        IOptions<OutboxStorageOptions> storageOptions,
+        IOptions<ProcessorOptions> processorOptions,
+        IOptions<PostgresOptions> postgresOptions) =>
+        new(
+            postgresOptions,
+            Options.Create(new ReplicationOptions { SlotName = slotName }),
+            storageOptions,
+            processorOptions,
+            TimeProvider.System,
+            NullLogger<OutboxHeartbeatEmitter>.Instance);
 
     public CheckpointStore CreateCheckpointStore(string slotName, string checkpointTopic) =>
         new(

@@ -35,6 +35,7 @@ public sealed class CheckpointPipelineTests(IntegrationFixture fixture)
         var processorOptions = Options.Create(new ProcessorOptions
         {
             CheckpointIntervalSeconds = 1,
+            HeartbeatIntervalSeconds = 3600,
             RetryDelaySeconds = 1,
             BatchSize = 500,
             QueueCapacity = 16,

@@ -108,21 +108,58 @@ public sealed class OutboxSlotReaderTests(IntegrationFixture fixture)
         logger.Entries.ShouldNotContain(entry => entry.Level == LogLevel.Warning);
     }
 
+    [Fact]
+    public async Task Read_Heartbeat_ComesAsFlaggedMessageWithCommitLsn()
+    {
+        var publicationName = IntegrationFixture.NewName();
+        await fixture.CreateEmptyPublicationAsync(publicationName);
+        var slotName = IntegrationFixture.NewName();
+        await fixture.CreateLogicalSlotAsync(slotName);
+        var confirmedBefore = (await fixture.GetSlotsAsync(slotName)).Single().ConfirmedFlushLsn;
+
+        var (_, logger, channel, cts, reading) = StartReader(publicationName, slotName);
+        using var __ = cts;
+
+        await fixture.ExecuteAsync(
+            "SELECT pg_logical_emit_message(true, $1, 'heartbeat')",
+            OutboxHeartbeatEmitter.Prefix(Prefix, slotName));
+
+        var heartbeat = (await ReadMessagesAsync(channel, 1, cts.Token)).ShouldHaveSingleItem();
+        heartbeat.IsHeartbeat.ShouldBeTrue();
+        heartbeat.TransactionEndLsn.ShouldNotBeNull().ShouldBeGreaterThan(0UL);
+
+        await cts.CancelAsync();
+        await Wait.SwallowAsync(reading);
+
+        var confirmedAfter = (await fixture.GetSlotsAsync(slotName)).Single().ConfirmedFlushLsn;
+        confirmedAfter.ShouldBe(confirmedBefore);
+
+        logger.Entries.ShouldContain(entry => entry.Level == LogLevel.Debug && entry.Message.Contains("heartbeat"));
+        logger.Entries.ShouldNotContain(entry => entry.Level == LogLevel.Warning);
+    }
+
     private (OutboxSlotReader Reader, RecordingLogger<OutboxSlotReader> Logger, Channel<OutboxMessage> Channel, CancellationTokenSource Cts, Task Reading) StartReader(
         string publicationName,
         string slotName)
     {
         var logger = new RecordingLogger<OutboxSlotReader>();
+        var processorOptions = Options.Create(new ProcessorOptions { HeartbeatIntervalSeconds = 3600 });
+        var storageOptions = fixture.BuildOptions<OutboxStorageOptions>(
+            OutboxStorageOptions.ConfigurationSection,
+            (OutboxStorageOptions.ConfigurationSection + ":WalMessagePrefix", $" {Prefix} "));
         var reader = new OutboxSlotReader(
             fixture.BuildOptions<PostgresOptions>(PostgresOptions.ConfigurationSection),
             fixture.BuildOptions<ReplicationOptions>(
                 ReplicationOptions.ConfigurationSection,
                 (ReplicationOptions.ConfigurationSection + ":SlotName", slotName),
                 (ReplicationOptions.ConfigurationSection + ":PublicationName", publicationName)),
-            fixture.BuildOptions<OutboxStorageOptions>(
-                OutboxStorageOptions.ConfigurationSection,
-                (OutboxStorageOptions.ConfigurationSection + ":WalMessagePrefix", $" {Prefix} ")),
-            Options.Create(new ProcessorOptions()),
+            storageOptions,
+            processorOptions,
+            fixture.CreateHeartbeat(
+                slotName,
+                storageOptions,
+                processorOptions,
+                fixture.BuildOptions<PostgresOptions>(PostgresOptions.ConfigurationSection)),
             new ReplicationProgress(),
             TimeProvider.System,
             new OutboxMetrics(new CollectorRegistry(), slotName),

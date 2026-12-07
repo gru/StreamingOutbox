@@ -59,6 +59,7 @@ public static class CdcOutboxServiceCollectionExtensions
         services.AddScoped<CheckpointStore>();
         services.AddSingleton(TimeProvider.System);
         services.AddScoped<ReplicationProgress>();
+        services.AddScoped<OutboxHeartbeatEmitter>();
         services.AddScoped<OutboxSlotReader>();
         services.AddScoped<IOutboxSlotReader>(sp => sp.GetRequiredService<OutboxSlotReader>());
         services.AddScoped<OutboxPublisher>();

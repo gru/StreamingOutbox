@@ -54,4 +54,9 @@ public class OutboxMessage
     /// безопасно подтверждать лишь после доставки всей транзакции.
     /// </summary>
     public ulong? TransactionEndLsn { get; internal set; }
+
+    /// <summary>
+    /// Признак heartbeat-сообщения: не публикуется в Kafka, продвигает позицию checkpoint.
+    /// </summary>
+    public bool IsHeartbeat { get; internal set; }
 }

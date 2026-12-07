@@ -37,6 +37,7 @@ public sealed class GracefulStopTests(IntegrationFixture fixture)
         var processorOptions = Options.Create(new ProcessorOptions
         {
             CheckpointIntervalSeconds = 3600,
+            HeartbeatIntervalSeconds = 3600,
             RetryDelaySeconds = 1,
             BatchSize = 500,
             QueueCapacity = 16,

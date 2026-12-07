@@ -7,6 +7,7 @@ using CdcOutbox.Core.Kafka;
 using CdcOutbox.Core.Metrics;
 using CdcOutbox.Core.Processing;
 using CdcOutbox.Core.Replication;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Npgsql;
@@ -125,11 +126,13 @@ public sealed class WalMessagesDeliveryTests(IntegrationFixture fixture)
         var registry = new CollectorRegistry();
         var metrics = new OutboxMetrics(registry, slotName);
         var progress = new ReplicationProgress();
+        var processorOptions = Options.Create(new ProcessorOptions { CheckpointIntervalSeconds = 1, HeartbeatIntervalSeconds = 3600 });
         var reader = new OutboxSlotReader(
             replPostgresOptions,
             replicationOptions,
             storageOptions,
-            Options.Create(new ProcessorOptions { CheckpointIntervalSeconds = 1 }),
+            processorOptions,
+            fixture.CreateHeartbeat(slotName, storageOptions, processorOptions, replPostgresOptions),
             progress,
             TimeProvider.System,
             metrics,
@@ -169,6 +172,96 @@ public sealed class WalMessagesDeliveryTests(IntegrationFixture fixture)
         var sqlRecord = consumed.Single(c => Encoding.UTF8.GetString(c.Message.Key) == "sql-key-1");
         sqlRecord.Partition.Value.ShouldBe(2);
         Encoding.UTF8.GetString(sqlRecord.Message.Headers.GetLastBytes("x-src")).ShouldBe("pg");
+    }
+
+    [Fact]
+    public async Task Heartbeat_UnderReplicationRole_AdvancesSlotWithoutPublishing()
+    {
+        var replPassword = "it_wal_repl_pwd_123";
+        await EnsureLeastPrivilegeRolesAndSchemaAsync("it_wal_writer_pwd_123", replPassword);
+
+        var baseConnString = fixture.BuildOptions<PostgresOptions>(PostgresOptions.ConfigurationSection).Value.ConnectionString;
+        var replPostgresOptions = Options.Create(new PostgresOptions
+        {
+            ConnectionString = new NpgsqlConnectionStringBuilder(baseConnString)
+            {
+                Username = "sys_replication",
+                Password = replPassword,
+            }.ConnectionString,
+        });
+
+        var publicationName = IntegrationFixture.NewName();
+        await fixture.CreateEmptyPublicationAsync(publicationName);
+        var slotName = IntegrationFixture.NewName();
+        await fixture.CreateLogicalSlotAsync(slotName, "pgoutput", failover: true);
+        var confirmedBefore = LsnText.TryParse((await fixture.GetSlotsAsync(slotName)).Single().ConfirmedFlushLsn);
+        confirmedBefore.ShouldNotBeNull();
+        var checkpointTopic = IntegrationFixture.NewName();
+        await fixture.CreateTopicAsync(checkpointTopic, partitions: 1);
+        var eventsTopic = IntegrationFixture.NewName();
+        await fixture.CreateTopicAsync(eventsTopic, partitions: 3);
+
+        var replicationOptions = fixture.BuildOptions<ReplicationOptions>(
+            ReplicationOptions.ConfigurationSection,
+            ("CdcOutbox:Replication:SlotName", slotName),
+            ("CdcOutbox:Replication:PublicationName", publicationName));
+        var processorOptions = Options.Create(new ProcessorOptions
+        {
+            CheckpointIntervalSeconds = 1,
+            HeartbeatIntervalSeconds = 1,
+            RetryDelaySeconds = 1,
+        });
+
+        // и чтение, и отправка heartbeat — от роли без прав сверх REPLICATION и CONNECT
+        var registry = new CollectorRegistry();
+        var metrics = new OutboxMetrics(registry, slotName);
+        var progress = new ReplicationProgress();
+        var emitterLogger = new RecordingLogger<OutboxHeartbeatEmitter>();
+        var storageOptions = Options.Create(new OutboxStorageOptions { WalMessagePrefix = IntegrationFixture.NewName() });
+        var reader = new OutboxSlotReader(
+            replPostgresOptions,
+            replicationOptions,
+            storageOptions,
+            processorOptions,
+            new OutboxHeartbeatEmitter(replPostgresOptions, replicationOptions, storageOptions, processorOptions, TimeProvider.System, emitterLogger),
+            progress,
+            TimeProvider.System,
+            metrics,
+            NullLogger<OutboxSlotReader>.Instance);
+        var checkpointStore = new CheckpointStore(
+            fixture.TransactionalProducer,
+            fixture.BuildOptions<KafkaOptions>(
+                KafkaOptions.ConfigurationSection,
+                ("CdcOutbox:Kafka:CheckpointTopic", checkpointTopic)),
+            replicationOptions,
+            TimeProvider.System,
+            NullLogger<CheckpointStore>.Instance);
+        var publisher = new OutboxPublisher(
+            fixture.TransactionalProducer,
+            processorOptions,
+            TimeProvider.System,
+            metrics,
+            progress,
+            checkpointStore,
+            NullLogger<OutboxPublisher>.Instance);
+
+        await RunPipelineUntilMetricAsync(reader, publisher, progress, registry, slotName, "outbox_heartbeats_total", expected: 2);
+
+        var text = await MetricsExport.ExportAsync(registry);
+        MetricsExport.ReadValue(text, "outbox_processor_sent_messages_total", slotName).ShouldBeNull();
+        emitterLogger.Entries.ShouldNotContain(entry => entry.Level >= LogLevel.Warning);
+
+        // без пула: после остановки эмиттер не оставляет соединений к PostgreSQL
+        // (стартовые проверки под этой же ролью пул сохраняют — их сессии не считаются)
+        var noConnections = await Wait.UntilAsync(async () => (await fixture.QueryAsync(
+            "SELECT count(*) FROM pg_stat_activity WHERE usename = 'sys_replication' AND query LIKE '%pg_logical_emit_message%'",
+            reader => reader.GetInt64(0))).Single() == 0, TimeSpan.FromSeconds(10));
+        noConnections.ShouldBeTrue();
+
+        var confirmed = await Wait.UntilAsync(async () =>
+            LsnText.TryParse((await fixture.GetSlotsAsync(slotName)).Single().ConfirmedFlushLsn) > confirmedBefore,
+            TimeSpan.FromSeconds(30));
+        confirmed.ShouldBeTrue();
     }
 
     private async Task EnsureLeastPrivilegeRolesAndSchemaAsync(string writerPassword, string replPassword)
@@ -266,20 +359,29 @@ public sealed class WalMessagesDeliveryTests(IntegrationFixture fixture)
         throw new FileNotFoundException("Не найден скрипт infrastructure/postgres/init/04-wal-messages.sql от каталога тестов.");
     }
 
-    private static async Task RunPipelineUntilDeliveredAsync(
+    private static Task RunPipelineUntilDeliveredAsync(
         OutboxSlotReader reader,
         OutboxPublisher publisher,
         ReplicationProgress progress,
         CollectorRegistry registry,
         string slotName,
-        int expectedCount)
+        int expectedCount) =>
+        RunPipelineUntilMetricAsync(reader, publisher, progress, registry, slotName, "outbox_processor_sent_messages_total", expectedCount);
+
+    private static async Task RunPipelineUntilMetricAsync(
+        OutboxSlotReader reader,
+        OutboxPublisher publisher,
+        ReplicationProgress progress,
+        CollectorRegistry registry,
+        string slotName,
+        string metric,
+        double expected)
     {
         var channel = Channel.CreateBounded<OutboxMessage>(128);
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
         var readTask = reader.ReadAsync(channel.Writer, cts.Token);
         var publishTask = publisher.PublishAsync(channel.Reader, CancellationToken.None);
 
-        var sentPrefix = $"outbox_processor_sent_messages_total{{slot=\"{slotName}\"}} ";
         var ok = await Wait.UntilAsync(async () =>
         {
             if (progress.CheckpointedPosition == 0)
@@ -288,19 +390,9 @@ public sealed class WalMessagesDeliveryTests(IntegrationFixture fixture)
             }
 
             var exported = await MetricsExport.ExportAsync(registry);
-            foreach (var line in exported.Split('\n'))
-            {
-                if (line.StartsWith(sentPrefix, StringComparison.Ordinal)
-                    && double.TryParse(line[sentPrefix.Length..].Trim(), CultureInfo.InvariantCulture, out var value)
-                    && value >= expectedCount)
-                {
-                    return true;
-                }
-            }
-
-            return false;
+            return MetricsExport.ReadValue(exported, metric, slotName) >= expected;
         }, TimeSpan.FromSeconds(35));
-        ok.ShouldBeTrue("сообщения не доставились в Kafka за отведённый таймаут");
+        ok.ShouldBeTrue($"метрика {metric} не достигла {expected} за отведённый таймаут");
 
         await cts.CancelAsync();
         await readTask;

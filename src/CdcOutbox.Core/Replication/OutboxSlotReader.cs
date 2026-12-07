@@ -21,6 +21,7 @@ public sealed class OutboxSlotReader(
     IOptions<ReplicationOptions> replicationOptions,
     IOptions<OutboxStorageOptions> storageOptions,
     IOptions<ProcessorOptions> processorOptions,
+    OutboxHeartbeatEmitter heartbeat,
     ReplicationProgress progress,
     TimeProvider timeProvider,
     OutboxMetrics metrics,
@@ -30,6 +31,7 @@ public sealed class OutboxSlotReader(
     private readonly string _slotName = replicationOptions.Value.SlotName;
     private readonly string _publicationName = replicationOptions.Value.PublicationName;
     private readonly string _walMessagePrefix = storageOptions.Value.WalMessagePrefix.Trim();
+    private readonly string _heartbeatPrefix = OutboxHeartbeatEmitter.Prefix(storageOptions.Value.WalMessagePrefix, replicationOptions.Value.SlotName);
     private readonly TimeSpan _flushInterval = TimeSpan.FromSeconds(processorOptions.Value.CheckpointIntervalSeconds);
     private readonly TimeSpan _finalCheckpointWait = TimeSpan.FromSeconds(processorOptions.Value.FinalCheckpointWaitSeconds);
 
@@ -57,6 +59,11 @@ public sealed class OutboxSlotReader(
             stopped);
 
         await using var enumerator = stream.GetAsyncEnumerator(streamCts.Token);
+
+        // heartbeat — параллельный цикл сессии: продвигает позицию слота в простое
+        using var heartbeatCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var beating = heartbeat.RunAsync(heartbeatCts.Token);
+
         try
         {
             while (true)
@@ -117,6 +124,10 @@ public sealed class OutboxSlotReader(
             // сбой фонового цикла (подтверждение позиции) не должен
             // маскировать результат чтения, а позицию дошлёт следующая сессия
             await SwallowAsync(flushing);
+
+            // heartbeat живёт вместе с сессией чтения
+            await heartbeatCts.CancelAsync();
+            await SwallowAsync(beating);
         }
     }
 
@@ -139,6 +150,12 @@ public sealed class OutboxSlotReader(
         _ => new(false, "Неожиданная ошибка чтения слота."),
     };
 
+    internal static bool IsOutboxFrame(byte flags, string prefix, string walMessagePrefix) =>
+        flags == 1 && string.Equals(prefix, walMessagePrefix, StringComparison.Ordinal);
+
+    internal static bool IsHeartbeat(byte flags, string prefix, string heartbeatPrefix) =>
+        flags == 1 && string.Equals(prefix, heartbeatPrefix, StringComparison.Ordinal);
+
     private async Task HandleCommitAsync(
         CommitMessage commit,
         List<OutboxMessage> transactionMessages,
@@ -151,16 +168,31 @@ public sealed class OutboxSlotReader(
             transactionMessages[^1].TransactionEndLsn = (ulong)commit.TransactionEndLsn;
 
             // запись пачки: заполненный канал останавливает чтение — backpressure
+            var events = 0;
             foreach (var buffered in transactionMessages)
             {
                 await output.WriteAsync(buffered, cancellationToken);
+                if (buffered.IsHeartbeat)
+                {
+                    continue;
+                }
+
                 metrics.RegisterReadMessage();
+                events++;
             }
 
-            logger.LogInformation(
-                "Транзакция {CommitLsn}: декодировано {MessageCount} outbox-сообщений.",
-                commit.TransactionEndLsn,
-                transactionMessages.Count);
+            if (events == 0)
+            {
+                logger.LogDebug("Транзакция {CommitLsn}: heartbeat.", commit.TransactionEndLsn);
+            }
+            else
+            {
+                logger.LogInformation(
+                    "Транзакция {CommitLsn}: декодировано {MessageCount} outbox-сообщений.",
+                    commit.TransactionEndLsn,
+                    events);
+            }
+
             transactionMessages.Clear();
         }
 
@@ -286,8 +318,8 @@ public sealed class OutboxSlotReader(
         List<OutboxMessage> transactionMessages,
         CancellationToken cancellationToken)
     {
-        var shouldDecode = logical.Flags == 1
-            && string.Equals(logical.Prefix, _walMessagePrefix, StringComparison.Ordinal);
+        var shouldDecode = IsOutboxFrame(logical.Flags, logical.Prefix, _walMessagePrefix);
+        var isHeartbeat = IsHeartbeat(logical.Flags, logical.Prefix, _heartbeatPrefix);
 
         // данные LogicalDecodingMessage всегда необходимо полностью вычитать из стрима Npgsql,
         // иначе непрочитанные байты сломают разбор последующих сообщений протокола репликации
@@ -300,6 +332,7 @@ public sealed class OutboxSlotReader(
                 WalOutboxFrameCodec.Decode(ReadOnlySpan<byte>.Empty, transactionMessages);
             }
 
+            AddHeartbeat(isHeartbeat, transactionMessages);
             return;
         }
 
@@ -313,10 +346,20 @@ public sealed class OutboxSlotReader(
             {
                 WalOutboxFrameCodec.Decode(memory.Span, transactionMessages);
             }
+
+            AddHeartbeat(isHeartbeat, transactionMessages);
         }
         finally
         {
             ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    private static void AddHeartbeat(bool isHeartbeat, List<OutboxMessage> transactionMessages)
+    {
+        if (isHeartbeat)
+        {
+            transactionMessages.Add(OutboxHeartbeatEmitter.CreateMessage());
         }
     }
 

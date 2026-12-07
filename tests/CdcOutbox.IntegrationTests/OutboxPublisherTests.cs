@@ -38,17 +38,20 @@ public sealed class OutboxPublisherTests(IntegrationFixture fixture)
             BatchSize = 16,
             RetryDelaySeconds = 1,
             CheckpointIntervalSeconds = 1,
+            HeartbeatIntervalSeconds = 3600,
         });
+        var storageOptions = fixture.BuildOptions<OutboxStorageOptions>(
+            OutboxStorageOptions.ConfigurationSection,
+            (OutboxStorageOptions.ConfigurationSection + ":WalMessagePrefix", prefix));
         var reader = new OutboxSlotReader(
             fixture.BuildOptions<PostgresOptions>(PostgresOptions.ConfigurationSection),
             fixture.BuildOptions<ReplicationOptions>(
                 ReplicationOptions.ConfigurationSection,
                 (ReplicationOptions.ConfigurationSection + ":SlotName", slotName),
                 (ReplicationOptions.ConfigurationSection + ":PublicationName", publicationName)),
-            fixture.BuildOptions<OutboxStorageOptions>(
-                OutboxStorageOptions.ConfigurationSection,
-                (OutboxStorageOptions.ConfigurationSection + ":WalMessagePrefix", prefix)),
+            storageOptions,
             processorOptions,
+            fixture.CreateHeartbeat(slotName, storageOptions, processorOptions, fixture.BuildOptions<PostgresOptions>(PostgresOptions.ConfigurationSection)),
             progress,
             TimeProvider.System,
             metrics,

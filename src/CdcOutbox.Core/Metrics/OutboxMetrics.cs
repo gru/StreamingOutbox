@@ -13,6 +13,7 @@ public sealed class OutboxMetrics
     private readonly Gauge _readMessages;
     private readonly Counter _errors;
     private readonly Counter _sentMessages;
+    private readonly Counter _heartbeats;
     private readonly Histogram _publishLatency;
     private readonly Histogram _messageAge;
     private readonly Gauge _pendingEvents;
@@ -56,6 +57,11 @@ public sealed class OutboxMetrics
         _sentMessages = factory.CreateCounter(
             "outbox_processor_sent_messages_total",
             "Количество outbox-сообщений, опубликованных в Kafka с подтверждением брокера, с момента запуска экземпляра.",
+            new CounterConfiguration { LabelNames = new[] { "slot" } });
+
+        _heartbeats = factory.CreateCounter(
+            "outbox_heartbeats_total",
+            "Количество heartbeat-сообщений, прошедших конвейер и продвинувших позицию доставки.",
             new CounterConfiguration { LabelNames = new[] { "slot" } });
 
         _publishLatency = factory.CreateHistogram(
@@ -151,6 +157,14 @@ public sealed class OutboxMetrics
     public void RegisterSentMessage()
     {
         _sentMessages.WithLabels(_slotName).Inc();
+    }
+
+    /// <summary>
+    /// Учесть heartbeat-сообщение, продвинувшее позицию доставки.
+    /// </summary>
+    public void RegisterHeartbeat()
+    {
+        _heartbeats.WithLabels(_slotName).Inc();
     }
 
     /// <summary>

@@ -21,11 +21,12 @@
 
 ## 3. Ядро конвейера
 
-Порядок: `OutboxProcessor` → `ReplicationProgress` → `IOutboxSlotReader`/`OutboxSlotReader` → `WalOutboxFrameCodec` → `OutboxMessage`.
+Порядок: `OutboxProcessor` → `ReplicationProgress` → `IOutboxSlotReader`/`OutboxSlotReader` → `OutboxHeartbeatEmitter` → `WalOutboxFrameCodec` → `OutboxMessage`.
 
 - `src/CdcOutbox.Core/Processing/OutboxProcessor.cs` — bounded-канал (`QueueCapacity`) как backpressure; сбой публикации отменяет чтение связанным CTS — смотреть на утечку незаблюдаемых задач.
-- `src/CdcOutbox.Core/Processing/ReplicationProgress.cs` — монотонность `MarkRead`/`MarkDelivered`/`MarkCheckpointed` (Interlocked-max); `MarkDelivered` только при полном успехе батча.
-- `src/CdcOutbox.Core/Replication/OutboxSlotReader.cs` — буферизация до `CommitMessage` (LSN коммита известен только там); декодируются только транзакционные логические WAL-сообщения с префиксом `WalMessagePrefix`, данные каждого сообщения вычитываются из стрима полностью, прочие пропускаются; graceful stop — разрыв стрима **после** завершающего handshake (грабля Npgsql: `SendStatusUpdate` работает только пока операция репликации активна).
+- `src/CdcOutbox.Core/Processing/ReplicationProgress.cs` — монотонность `MarkRead`/`MarkDelivered`/`MarkCheckpointed` (Interlocked-max); `MarkDelivered` — по максимальному LSN доставленных сообщений батча (без проверки полного успеха батча — известный дефект, AGENTS.md «Незавершённые задачи», задача 19).
+- `src/CdcOutbox.Core/Replication/OutboxSlotReader.cs` — буферизация до `CommitMessage` (LSN коммита известен только там); декодируются только транзакционные логические WAL-сообщения с префиксом `WalMessagePrefix`, сообщения с префиксом heartbeat (`<WalMessagePrefix>-heartbeat-<slot>`) становятся `OutboxMessage` с признаком `IsHeartbeat` — тем же путём до канала, данные каждого сообщения вычитываются из стрима полностью, прочие пропускаются; graceful stop — разрыв стрима **после** завершающего handshake (грабля Npgsql: `SendStatusUpdate` работает только пока операция репликации активна).
+- `src/CdcOutbox.Core/Replication/OutboxHeartbeatEmitter.cs` — отправка heartbeat: параллельный цикл сессии чтения, таймер → `pg_logical_emit_message(true, …)` с префиксом `<WalMessagePrefix>-heartbeat-<slot>` (формула — `Prefix`) соединением без пула (каждый heartbeat — к текущему primary); неудача — WARNING и повтор через интервал.
 - `src/CdcOutbox.Core/Replication/ReadingIssue.cs` — классификация ошибок чтения: терминальная только инвалидированный слот, остальное транзиентное.
 - `src/CdcOutbox.Core/Replication/WalOutboxFrameCodec.cs` — кодек кадра OBX v1 (big-endian, поля с int32-длиной); на сообщение аллоцируются только `OutboxMessage`, строки UTF-8 и байты Key/Body; любой дефект кадра — `FormatException`.
 - `src/CdcOutbox.Core/OutboxMessage.cs` — внутреннее представление сообщения outbox (поля кадра).
@@ -35,7 +36,7 @@
 Порядок: `OutboxPublisher` → `OutboxProducerConfig` → `CheckpointStore` → `LsnText`.
 
 - `src/CdcOutbox.Core/Kafka/OutboxPublisher.cs` — батч ≤ `BatchSize`, один батч in-flight; delivery-репорт — момент метрик; провал → упорядоченная in-memory retry-очередь, дренируется первой; headers — JSON-объект строк, битые → консервативная остановка публикации.
-- Единый последовательный цикл транзакций: `BeginTransaction` → produce → delivery-репорты → (каденс истёк) checkpoint-запись в той же транзакции → `Commit`; частичный сбой — доставленная часть commit'ится.
+- Единый последовательный цикл транзакций: `BeginTransaction` → produce → delivery-репорты → (каденс истёк) checkpoint-запись в той же транзакции → `Commit`; частичный сбой — доставленная часть commit'ится. Heartbeat — через тот же цикл без produce: считается доставленным; батч только из heartbeat'ов при неистёкшем каденсе Kafka-транзакцию не открывает — позицию записывает checkpoint-only транзакция простоя.
 - `src/CdcOutbox.Core/Kafka/OutboxProducerConfig.cs` — `transactional.id = cdc-outbox-<slot>`, `transaction.timeout.ms = DeliveryTimeoutMs + 60 000`, `HeartbeatIntervalMs = SessionTimeoutMs / 3`, mTLS из X509Store по thumbprint.
 - `src/CdcOutbox.Core/Kafka/CheckpointStore.cs` — ключ = слот, партиция 0; `ReadLatest` — assign-only консюмер с `read_committed`: записи прерванных транзакций невидимы.
 - `src/CdcOutbox.Core/Replication/LsnText.cs` — Format/TryParse «X/Y».

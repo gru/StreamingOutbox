@@ -106,4 +106,25 @@ public sealed class OutboxSlotReaderTests
         issue.IsTerminal.ShouldBeFalse();
         issue.Description.ShouldContain("Неожиданная");
     }
+
+    [Theory]
+    [InlineData(1, "outbox", true)]
+    [InlineData(0, "outbox", false)]
+    [InlineData(1, "OUTBOX", false)]
+    [InlineData(1, "outbox-legacy", false)]
+    [InlineData(1, "outbox-heartbeat-outbox_slot", false)]
+    public void IsOutboxFrame_OnlyTransactionalMessageWithOutboxPrefix(byte flags, string prefix, bool expected)
+    {
+        OutboxSlotReader.IsOutboxFrame(flags, prefix, "outbox").ShouldBe(expected);
+    }
+
+    [Theory]
+    [InlineData(1, "outbox-heartbeat-outbox_slot", true)]
+    [InlineData(0, "outbox-heartbeat-outbox_slot", false)]
+    [InlineData(1, "outbox-heartbeat-other_slot", false)]
+    [InlineData(1, "outbox", false)]
+    public void IsHeartbeat_OnlyTransactionalMessageOfOwnSlot(byte flags, string prefix, bool expected)
+    {
+        OutboxSlotReader.IsHeartbeat(flags, prefix, "outbox-heartbeat-outbox_slot").ShouldBe(expected);
+    }
 }

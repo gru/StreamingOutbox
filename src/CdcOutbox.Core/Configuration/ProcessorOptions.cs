@@ -31,6 +31,12 @@ public sealed class ProcessorOptions
     public int CheckpointIntervalSeconds { get; set; } = 5;
 
     /// <summary>
+    /// Интервал отправки heartbeat, с.
+    /// </summary>
+    [Range(1, int.MaxValue, ErrorMessage = "CdcOutbox:Processor:HeartbeatIntervalSeconds должен быть положительным.")]
+    public int HeartbeatIntervalSeconds { get; set; } = 10;
+
+    /// <summary>
     /// Начальная пауза повторных попыток, с.
     /// </summary>
     [Range(1, int.MaxValue, ErrorMessage = "CdcOutbox:Processor:RetryDelaySeconds должен быть положительным.")]

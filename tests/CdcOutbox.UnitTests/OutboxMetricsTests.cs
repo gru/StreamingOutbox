@@ -65,6 +65,20 @@ public sealed class OutboxMetricsTests
     }
 
     [Fact]
+    public async Task RegisterHeartbeat_Increments()
+    {
+        var registry = new CollectorRegistry();
+        var metrics = new OutboxMetrics(registry, slotName: "it_slot");
+
+        metrics.RegisterHeartbeat();
+        metrics.RegisterHeartbeat();
+
+        var text = await MetricsExport.ExportAsync(registry);
+        text.ShouldContain("# HELP outbox_heartbeats_total");
+        text.ShouldContain("outbox_heartbeats_total{slot=\"it_slot\"} 2");
+    }
+
+    [Fact]
     public async Task PublicationMetrics_ExposeSamples()
     {
         var registry = new CollectorRegistry();

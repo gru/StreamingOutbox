@@ -185,20 +185,44 @@ public sealed class OutboxPublisher(
         Queue<OutboxMessage> retry,
         CancellationToken cancellationToken)
     {
+        if (batch.All(pending => pending.Message.IsHeartbeat) && !CheckpointDue())
+        {
+            // публиковать и фиксировать нечего: позицию запишет checkpoint-транзакция простоя по каденсу
+            DeliverHeartbeats(batch);
+            return;
+        }
+
         var failed = new List<OutboxMessage>();
         producer.BeginTransaction();
         ulong? deliveredLsn = null;
         var allDelivered = true;
         var checkpointPlanned = false;
+        var deliveredHeartbeats = 0;
         try
         {
             foreach (var pending in batch)
             {
-                ProduceMessage(pending, cancellationToken);
+                if (!pending.Message.IsHeartbeat)
+                {
+                    ProduceMessage(pending, cancellationToken);
+                }
             }
 
             foreach (var pending in batch)
             {
+                if (pending.Message.IsHeartbeat)
+                {
+                    // heartbeat доставлен без публикации: позиция — если всё старшее в батче доставлено
+                    if (allDelivered && pending.Message.TransactionEndLsn is { } heartbeatLsn
+                        && (deliveredLsn is null || heartbeatLsn > deliveredLsn))
+                    {
+                        deliveredLsn = heartbeatLsn;
+                        deliveredHeartbeats++;
+                    }
+
+                    continue;
+                }
+
                 if (pending.Delivery is null)
                 {
                     allDelivered = false;
@@ -276,6 +300,11 @@ public sealed class OutboxPublisher(
             progress.MarkDelivered(committed);
         }
 
+        for (var i = 0; i < deliveredHeartbeats; i++)
+        {
+            metrics.RegisterHeartbeat();
+        }
+
         if (checkpointPlanned && deliveredLsn is { } checkpointed)
         {
             progress.MarkCheckpointed(checkpointed, now);
@@ -309,6 +338,27 @@ public sealed class OutboxPublisher(
 
     private bool CheckpointDue() =>
         _lastCheckpointAt is not { } last || timeProvider.GetUtcNow() - last >= _checkpointInterval;
+
+    /// <summary>
+    /// Доставить heartbeat'ы батча без транзакции Kafka.
+    /// </summary>
+    private void DeliverHeartbeats(List<PendingMessage> batch)
+    {
+        ulong? delivered = null;
+        foreach (var pending in batch)
+        {
+            if (pending.Message.TransactionEndLsn is { } heartbeatLsn)
+            {
+                delivered = Math.Max(delivered ?? 0UL, heartbeatLsn);
+                metrics.RegisterHeartbeat();
+            }
+        }
+
+        if (delivered is { } position)
+        {
+            progress.MarkDelivered(position);
+        }
+    }
 
     /// <summary>
     /// Сохранить несохранённый прогресс при простое потока.

@@ -37,7 +37,7 @@ Writer и KafkaValidator — самостоятельные сервисы те�
 | `scripts/test.sh` | полный прогон тестов решения: поднимает одноразовый мини-стенд и исполняет `dotnet test` в sdk-контейнере в его сети |
 | `scripts/lint.sh` | проверка стиля: `dotnet format --verify-no-changes` в sdk-контейнере |
 | `scripts/init/apply-bootstrap.sh` | пересборка `synchronized_standby_slots` на текущем primary (после каждой смены лидера) |
-| `scripts/test/integration-delivery.sh` | приёмочный харнесс доставки end-to-end: запись → вердикт → рестарт в середине прогона → отказы PG/Kafka → фаза Active-Passive при поднятой паре |
+| `scripts/test/integration-delivery.sh` | приёмочный харнесс доставки end-to-end: запись → вердикт → heartbeat в простое → рестарт в середине прогона → отказы PG/Kafka → фаза Active-Passive при поднятой паре |
 | `scripts/reset/wipe.sh` | полный сброс стенда: контейнеры, сети, volumes только этого compose-проекта |
 
 ## Стенд
