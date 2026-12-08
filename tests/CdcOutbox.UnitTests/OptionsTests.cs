@@ -16,6 +16,7 @@ public sealed class OptionsTests
         var storage = new OutboxStorageOptions();
         var kafka = new KafkaOptions();
         var processor = new ProcessorOptions();
+        var partitions = new PartitionOptions();
 
         postgres.ConnectionString.ShouldBe(string.Empty);
         replication.SlotName.ShouldBe(string.Empty);
@@ -49,6 +50,12 @@ public sealed class OptionsTests
         processor.BackoffResetSessionSeconds.ShouldBe(30);
         processor.FinalCheckpointWaitSeconds.ShouldBe(15);
         processor.ShutdownTimeoutSeconds.ShouldBe(30);
+        partitions.Enabled.ShouldBeFalse();
+        partitions.PrecreateHours.ShouldBe(48);
+        partitions.MaintenanceIntervalMinutes.ShouldBe(15);
+        partitions.SealGraceMinutes.ShouldBe(5);
+        partitions.RetentionHours.ShouldBe(0);
+        partitions.RecoveryBatchSize.ShouldBe(1000);
     }
 
     [Fact]
@@ -59,6 +66,7 @@ public sealed class OptionsTests
         OutboxStorageOptions.ConfigurationSection.ShouldBe("CdcOutbox:Storage");
         KafkaOptions.ConfigurationSection.ShouldBe("CdcOutbox:Kafka");
         ProcessorOptions.ConfigurationSection.ShouldBe("CdcOutbox:Processor");
+        PartitionOptions.ConfigurationSection.ShouldBe("CdcOutbox:Partitions");
     }
 
     [Fact]
@@ -82,12 +90,14 @@ public sealed class OptionsTests
         var storage = new OutboxStorageOptions();
         var kafka = new KafkaOptions { BootstrapServers = "kafka1:9092,kafka2:9092,kafka3:9092" };
         var processor = new ProcessorOptions();
+        var partitions = new PartitionOptions();
 
         Validate(postgres).ShouldBeEmpty();
         Validate(replication).ShouldBeEmpty();
         Validate(storage).ShouldBeEmpty();
         Validate(kafka).ShouldBeEmpty();
         Validate(processor).ShouldBeEmpty();
+        Validate(partitions).ShouldBeEmpty();
     }
 
     [Fact]
@@ -157,6 +167,28 @@ public sealed class OptionsTests
         RangeError(new ProcessorOptions { BackoffResetSessionSeconds = -1 }).ShouldContain("BackoffResetSessionSeconds");
         RangeError(new ProcessorOptions { FinalCheckpointWaitSeconds = 0 }).ShouldContain("FinalCheckpointWaitSeconds");
         RangeError(new ProcessorOptions { ShutdownTimeoutSeconds = 0 }).ShouldContain("ShutdownTimeoutSeconds");
+    }
+
+    [Fact]
+    public void Partitions_OutOfRangeNumbers_FailRangeValidation()
+    {
+        RangeError(new PartitionOptions { PrecreateHours = 1 }).ShouldContain("PrecreateHours");
+        RangeError(new PartitionOptions { MaintenanceIntervalMinutes = 0 }).ShouldContain("MaintenanceIntervalMinutes");
+        RangeError(new PartitionOptions { SealGraceMinutes = 0 }).ShouldContain("SealGraceMinutes");
+        RangeError(new PartitionOptions { RetentionHours = -1 }).ShouldContain("RetentionHours");
+        RangeError(new PartitionOptions { RecoveryBatchSize = 0 }).ShouldContain("RecoveryBatchSize");
+
+        // Кросс-валидация PrecreateHours относительно MaintenanceIntervalMinutes
+        Validate(new PartitionOptions { PrecreateHours = 24, MaintenanceIntervalMinutes = 1440 })
+            .ShouldHaveSingleItem()
+            .ErrorMessage!.ShouldContain("PrecreateHours");
+        Validate(new PartitionOptions { PrecreateHours = 25, MaintenanceIntervalMinutes = 1440 })
+            .ShouldBeEmpty();
+        Validate(new PartitionOptions { PrecreateHours = 2, MaintenanceIntervalMinutes = 60 })
+            .ShouldBeEmpty();
+        Validate(new PartitionOptions { PrecreateHours = 2, MaintenanceIntervalMinutes = 61 })
+            .ShouldHaveSingleItem()
+            .ErrorMessage!.ShouldContain("PrecreateHours");
     }
 
     [Fact]

@@ -24,6 +24,7 @@ public sealed class OutboxSlotReaderTests
             "replication slot does not exist", "ERROR", "ERROR", PostgresErrorCodes.UndefinedObject));
 
         issue.IsTerminal.ShouldBeFalse();
+        issue.Kind.ShouldBe(ReadingIssueKind.SlotMissing);
         issue.Description.ShouldContain("42704");
         issue.Description.ShouldContain("пересоздание");
         issue.Description.ShouldContain("Продолжаю попытки");
@@ -37,7 +38,19 @@ public sealed class OutboxSlotReaderTests
             "ERROR", "ERROR", PostgresErrorCodes.ObjectNotInPrerequisiteState));
 
         issue.IsTerminal.ShouldBeTrue();
+        issue.Kind.ShouldBe(ReadingIssueKind.SlotInvalidated);
         issue.Description.ShouldContain("инвалидирован");
+    }
+
+    [Fact]
+    public void FindReadingIssue_CanNoLongerGetChanges_SlotInvalidated()
+    {
+        var issue = OutboxSlotReader.FindReadingIssue(new PostgresException(
+            "can no longer get changes from replication slot \"outbox_slot\"",
+            "ERROR", "ERROR", PostgresErrorCodes.ObjectNotInPrerequisiteState));
+
+        issue.IsTerminal.ShouldBeTrue();
+        issue.Kind.ShouldBe(ReadingIssueKind.SlotInvalidated);
     }
 
     [Fact]
