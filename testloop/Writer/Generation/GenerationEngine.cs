@@ -291,6 +291,7 @@ public sealed class GenerationEngine(OutboxWriter db, WriterMetrics metrics, ILo
             var res = await db.WriteBatchAsync(
                 messages,
                 ctx.Profile.WalMessagePrefix,
+                ctx.Profile.WriteBackupTable,
                 ctx.HardCts.Token,
                 ctx.StopCts.Token);
             var reconnects = Math.Max(0, res.Attempts - 1);

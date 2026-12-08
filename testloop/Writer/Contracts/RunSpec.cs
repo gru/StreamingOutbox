@@ -56,4 +56,9 @@ public sealed class RunSpec
     /// Префикс логических WAL-сообщений прогона; null — взять дефолт из конфигурации.
     /// </summary>
     public string? WalMessagePrefix { get; set; }
+
+    /// <summary>
+    /// Дублировать сообщения батча в страховочную таблицу outbox.messages_partitioned; null — взять дефолт.
+    /// </summary>
+    public bool? WriteBackupTable { get; set; }
 }

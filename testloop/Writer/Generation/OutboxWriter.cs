@@ -38,6 +38,11 @@ public sealed class OutboxWriter(WriterOptions options) : IAsyncDisposable
 
     private const string EmitFrameSql = "SELECT outbox.emit_frame($1, $2)";
 
+    private const string InsertBackupBatchSql =
+        "INSERT INTO outbox.messages_partitioned (id, topic, key, body, headers) " +
+        "SELECT * FROM unnest($1::bigint[], $2::varchar[], $3::bytea[], $4::bytea[], $5::varchar[]) " +
+        "ON CONFLICT DO NOTHING";
+
     private static readonly HashSet<string> TransientSqlStates = new()
     {
         "08000", "08003", "08006", "08001", "08004", "08007",
@@ -70,13 +75,15 @@ public sealed class OutboxWriter(WriterOptions options) : IAsyncDisposable
     }
 
     /// <summary>
-    /// Записывает батч одной транзакцией: один кадр OBX v1 → commit.
+    /// Записывает батч одной транзакцией: опциональный батч-INSERT в страховочную таблицу
+    /// + один кадр OBX v1 в WAL → commit.
     /// Транзиентные сбои ретраются тем же кадром. hardCt прерывает попытки немедленно;
     /// stopCt — только ожидание между ретраями.
     /// </summary>
     public async Task<BatchResult> WriteBatchAsync(
         GeneratedMessage[] batch,
         string walMessagePrefix,
+        bool writeBackupTable,
         CancellationToken hardCt,
         CancellationToken stopCt)
     {
@@ -93,6 +100,11 @@ public sealed class OutboxWriter(WriterOptions options) : IAsyncDisposable
             {
                 await using var conn = await source.OpenConnectionAsync(hardCt);
                 await using var tx = await conn.BeginTransactionAsync(hardCt);
+
+                if (writeBackupTable && batch.Length > 0)
+                {
+                    await InsertBackupBatchAsync(conn, tx, batch, hardCt);
+                }
 
                 await using var emit = new NpgsqlCommand(EmitFrameSql, conn, tx);
                 emit.Parameters.Add(new NpgsqlParameter<byte[]> { NpgsqlDbType = NpgsqlDbType.Bytea, TypedValue = frame });
@@ -135,6 +147,39 @@ public sealed class OutboxWriter(WriterOptions options) : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         await Source.DisposeAsync();
+    }
+
+    private static async Task InsertBackupBatchAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        GeneratedMessage[] batch,
+        CancellationToken ct)
+    {
+        var ids = new long[batch.Length];
+        var topics = new string[batch.Length];
+        var keys = new byte[batch.Length][];
+        var bodies = new byte[batch.Length][];
+        var headers = new string[batch.Length];
+
+        for (var i = 0; i < batch.Length; i++)
+        {
+            var m = batch[i];
+            ids[i] = m.Id;
+            topics[i] = m.Topic;
+            keys[i] = m.Key;
+            bodies[i] = m.Body;
+            headers[i] = m.Headers;
+        }
+
+        // created_at не передаём: PostgreSQL подставляет DEFAULT clock_timestamp() на каждой попытке,
+        // поэтому ретрай после простоя через границу часа попадает в активную партицию, а не в запломбированную.
+        await using var insert = new NpgsqlCommand(InsertBackupBatchSql, conn, tx);
+        insert.Parameters.Add(new NpgsqlParameter<long[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Bigint, TypedValue = ids });
+        insert.Parameters.Add(new NpgsqlParameter<string[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Varchar, TypedValue = topics });
+        insert.Parameters.Add(new NpgsqlParameter<byte[][]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Bytea, TypedValue = keys });
+        insert.Parameters.Add(new NpgsqlParameter<byte[][]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Bytea, TypedValue = bodies });
+        insert.Parameters.Add(new NpgsqlParameter<string[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Varchar, TypedValue = headers });
+        await insert.ExecuteNonQueryAsync(ct);
     }
 
     private static NpgsqlDataSource BuildSource(string host, int port, DatabaseOptions db, int maxPool)

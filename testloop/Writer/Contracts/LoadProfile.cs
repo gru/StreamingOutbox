@@ -59,6 +59,11 @@ public sealed record LoadProfile
     public string WalMessagePrefix { get; init; } = "outbox";
 
     /// <summary>
+    /// Дублировать сообщения батча в страховочную таблицу outbox.messages_partitioned в той же транзакции.
+    /// </summary>
+    public bool WriteBackupTable { get; init; }
+
+    /// <summary>
     /// Сливает запрос с дефолтами конфигурации и валидирует; null + errors — некорректная комбинация.
     /// </summary>
     public static LoadProfile? Resolve(WriterOptions options, RunSpec? request, List<string> errors)
@@ -79,6 +84,7 @@ public sealed record LoadProfile
             WalMessagePrefix = string.IsNullOrWhiteSpace(r?.WalMessagePrefix)
                 ? d.WalMessagePrefix
                 : r.WalMessagePrefix.Trim(),
+            WriteBackupTable = r?.WriteBackupTable ?? d.WriteBackupTable,
         };
 
         if (profile.MessageSizeBytes is < 1 or > 10_000_000)
