@@ -134,20 +134,20 @@ public sealed class OutboxSlotReader(
     internal static ReadingIssue FindReadingIssue(Exception exception) => exception switch
     {
         PostgresException { SqlState: PostgresErrorCodes.UndefinedObject } =>
-            new(false, "Слот отсутствует или удалён (SQLSTATE 42704) — автопересоздание запрещено: пересоздание с текущей позиции потеряет непрочитанный WAL. Продолжаю попытки: слот может появиться после смены primary или вмешательства оператора."),
+            new(ReadingIssueKind.SlotMissing, "Слот отсутствует или удалён (SQLSTATE 42704) — автопересоздание запрещено: пересоздание с текущей позиции потеряет непрочитанный WAL. Продолжаю попытки: слот может появиться после смены primary или вмешательства оператора."),
         PostgresException { SqlState: "55006" } postgresException =>
-            new(false, $"Слот занят другим консюмером (SQLSTATE 55006: {postgresException.MessageText}) — повторное подключение после паузы."),
+            new(ReadingIssueKind.Retryable, $"Слот занят другим консюмером (SQLSTATE 55006: {postgresException.MessageText}) — повторное подключение после паузы."),
         PostgresException { SqlState: PostgresErrorCodes.ReadOnlySqlTransaction } =>
-            new(false, "Подключение попало на read-only узел (SQLSTATE 25006) — повтор после переключения primary."),
+            new(ReadingIssueKind.Retryable, "Подключение попало на read-only узел (SQLSTATE 25006) — повтор после переключения primary."),
         PostgresException postgresException when IsSlotInvalidated(postgresException) =>
-            new(true, $"Слот инвалидирован сервером (SQLSTATE {postgresException.SqlState}: {postgresException.MessageText}) — WAL утерян, чтение невозможно."),
+            new(ReadingIssueKind.SlotInvalidated, $"Слот инвалидирован сервером (SQLSTATE {postgresException.SqlState}: {postgresException.MessageText}) — WAL утерян, чтение невозможно."),
         PostgresException postgresException =>
-            new(false, $"PostgreSQL отклонил сессию репликации (SQLSTATE {postgresException.SqlState}: {postgresException.MessageText})."),
+            new(ReadingIssueKind.Retryable, $"PostgreSQL отклонил сессию репликации (SQLSTATE {postgresException.SqlState}: {postgresException.MessageText})."),
         NpgsqlException or IOException =>
-            new(false, "Сетевая ошибка или недоступность PostgreSQL — повторное подключение после паузы."),
+            new(ReadingIssueKind.Retryable, "Сетевая ошибка или недоступность PostgreSQL — повторное подключение после паузы."),
         FormatException or InvalidOperationException =>
-            new(false, "Ошибка декодирования кадра логических WAL-сообщений — битый кадр OBX; сообщение будет перечитано с той же позиции."),
-        _ => new(false, "Неожиданная ошибка чтения слота."),
+            new(ReadingIssueKind.Retryable, "Ошибка декодирования кадра логических WAL-сообщений — битый кадр OBX; сообщение будет перечитано с той же позиции."),
+        _ => new(ReadingIssueKind.Retryable, "Неожиданная ошибка чтения слота."),
     };
 
     internal static bool IsOutboxFrame(byte flags, string prefix, string walMessagePrefix) =>
@@ -364,5 +364,6 @@ public sealed class OutboxSlotReader(
     }
 
     private static bool IsSlotInvalidated(PostgresException exception) =>
-        exception.MessageText.Contains("invalidated", StringComparison.OrdinalIgnoreCase);
+        exception.MessageText.Contains("invalidated", StringComparison.OrdinalIgnoreCase) ||
+        exception.MessageText.Contains("can no longer get changes", StringComparison.OrdinalIgnoreCase);
 }
