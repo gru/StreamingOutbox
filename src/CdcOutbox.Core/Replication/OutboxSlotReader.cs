@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Globalization;
 using System.Threading.Channels;
 using CdcOutbox.Core.Configuration;
 using CdcOutbox.Core.Metrics;
@@ -40,6 +41,32 @@ public sealed class OutboxSlotReader(
     {
         await using var connection = new LogicalReplicationConnection(_connectionString);
         await connection.Open(cancellationToken);
+
+        // Проверяем system_identifier и WAL timeline прямо на соединении репликации (IDENTIFY_SYSTEM) до StartReplication:
+        // при переключении маршрута на другой кластер или смене ветки WAL (нестрогий failover/PITR) перезапускаем срок.
+        if (progress.SystemIdentifier is not null || progress.Timeline is not null)
+        {
+            var identity = await connection.IdentifySystem(cancellationToken);
+            if (progress.SystemIdentifier is { } expectedSystemIdentifier &&
+                ulong.TryParse(identity.SystemId, NumberStyles.None, CultureInfo.InvariantCulture, out var rawSystemId))
+            {
+                var liveSystemIdentifier = unchecked((long)rawSystemId);
+                if (liveSystemIdentifier != expectedSystemIdentifier)
+                {
+                    throw new SlotRecoveryRequiredException(
+                        $"Сменился system_identifier кластера на соединении репликации " +
+                        $"(ожидалось {expectedSystemIdentifier}, фактически {liveSystemIdentifier}) — требуется перезапуск срока.");
+                }
+            }
+
+            var liveTimeline = unchecked((int)identity.Timeline);
+            if (progress.Timeline is { } expectedTimeline && liveTimeline != expectedTimeline)
+            {
+                throw new SlotRecoveryRequiredException(
+                    $"Сменился WAL timeline на соединении репликации " +
+                    $"(ожидалось {expectedTimeline}, фактически {liveTimeline}) — требуется перезапуск срока.");
+            }
+        }
 
         var slot = new PgOutputReplicationSlot(_slotName);
         var options = new PgOutputReplicationOptions(_publicationName, PgOutputProtocolVersion.V1, messages: true);

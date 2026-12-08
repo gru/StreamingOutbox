@@ -23,6 +23,11 @@ public sealed class OutboxMetrics
     private readonly Counter _checkpointSkips;
     private readonly Counter _slotReconnects;
     private readonly Counter _failovers;
+    private readonly Gauge _futurePartitions;
+    private readonly Counter _partitionsCreated;
+    private readonly Counter _partitionsDropped;
+    private readonly Counter _partitionAutoRecoveries;
+    private readonly Counter _partitionRecoveredMessages;
 
     /// <summary>
     /// Метрики на переданном реестре (в сервисе — DefaultRegistry, экспортируемый /metrics).
@@ -115,6 +120,31 @@ public sealed class OutboxMetrics
         _failovers = factory.CreateCounter(
             "outbox_failovers_total",
             "Количество получений лидерства в consumer group cdc-checkpoints (арбитраж Active-Passive): первое избрание = 1, каждая смена лидера в пользу экземпляра +1; перезапуск процесса обнуляет (счётчик в памяти).",
+            new CounterConfiguration { LabelNames = new[] { "slot" } });
+
+        _futurePartitions = factory.CreateGauge(
+            "outbox_future_partitions_count",
+            "Текущее количество предсозданных будущих часовых страховочных партиций.",
+            new GaugeConfiguration { LabelNames = new[] { "slot" } });
+
+        _partitionsCreated = factory.CreateCounter(
+            "outbox_partitions_created_total",
+            "Общее количество созданных часовых страховочных партиций.",
+            new CounterConfiguration { LabelNames = new[] { "slot" } });
+
+        _partitionsDropped = factory.CreateCounter(
+            "outbox_partitions_dropped_total",
+            "Общее количество удалённых доставленных часовых страховочных партиций.",
+            new CounterConfiguration { LabelNames = new[] { "slot" } });
+
+        _partitionAutoRecoveries = factory.CreateCounter(
+            "outbox_partition_auto_recoveries_total",
+            "Количество выполненных циклов автоматического 24/7 восстановления доставки из страховочных партиций.",
+            new CounterConfiguration { LabelNames = new[] { "slot" } });
+
+        _partitionRecoveredMessages = factory.CreateCounter(
+            "outbox_partition_recovered_messages_total",
+            "Общее количество сообщений, дочитанных и опубликованных из страховочных партиций при авто-восстановлении.",
             new CounterConfiguration { LabelNames = new[] { "slot" } });
     }
 
@@ -250,5 +280,58 @@ public sealed class OutboxMetrics
     public void RegisterFailover()
     {
         _failovers.WithLabels(_slotName).Inc();
+    }
+
+    /// <summary>
+    /// Установить текущее количество предсозданных будущих часовых партиций.
+    /// </summary>
+    /// <param name="count">Число будущих партиций.</param>
+    public void SetFuturePartitionsCount(int count)
+    {
+        _futurePartitions.WithLabels(_slotName).Set(count > 0 ? count : 0);
+    }
+
+    /// <summary>
+    /// Учесть созданные часовые страховочные партиции.
+    /// </summary>
+    /// <param name="count">Количество созданных партиций.</param>
+    public void RegisterPartitionsCreated(int count)
+    {
+        if (count > 0)
+        {
+            _partitionsCreated.WithLabels(_slotName).Inc(count);
+        }
+    }
+
+    /// <summary>
+    /// Учесть удалённые доставленные часовые страховочные партиции.
+    /// </summary>
+    /// <param name="count">Количество удалённых партиций.</param>
+    public void RegisterPartitionsDropped(int count)
+    {
+        if (count > 0)
+        {
+            _partitionsDropped.WithLabels(_slotName).Inc(count);
+        }
+    }
+
+    /// <summary>
+    /// Зарегистрировать выполненный цикл авто-восстановления из страховочных партиций.
+    /// </summary>
+    public void RegisterPartitionAutoRecovery()
+    {
+        _partitionAutoRecoveries.WithLabels(_slotName).Inc();
+    }
+
+    /// <summary>
+    /// Учесть сообщения, восстановленные из страховочных партиций.
+    /// </summary>
+    /// <param name="count">Количество опубликованных сообщений.</param>
+    public void RegisterPartitionRecoveredMessages(long count)
+    {
+        if (count > 0)
+        {
+            _partitionRecoveredMessages.WithLabels(_slotName).Inc(count);
+        }
     }
 }

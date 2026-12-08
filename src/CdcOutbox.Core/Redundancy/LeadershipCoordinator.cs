@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using CdcOutbox.Core.Configuration;
 using CdcOutbox.Core.Metrics;
 using CdcOutbox.Core.Processing;
@@ -24,12 +25,20 @@ public sealed class LeadershipCoordinator(
 
     private readonly TimeSpan _retryDelay = TimeSpan.FromSeconds(processorOptions.Value.RetryDelaySeconds);
     private readonly TimeSpan _maxRetryDelay = TimeSpan.FromSeconds(processorOptions.Value.MaxRetryDelaySeconds);
+    private readonly TimeSpan _stableSessionInterval = TimeSpan.FromSeconds(processorOptions.Value.BackoffResetSessionSeconds);
+    private readonly RetryBackoff _recoveryBackoff = new(
+        TimeSpan.FromSeconds(processorOptions.Value.RetryDelaySeconds),
+        TimeSpan.FromSeconds(processorOptions.Value.MaxRetryDelaySeconds));
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly TaskCompletionSource _fatal = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private AsyncServiceScope? _termScope;
     private CancellationTokenSource? _termCts;
     private CancellationTokenSource? _grantCts;
     private Task? _deliveryTask;
+    private IReadOnlyList<TopicPartition>? _assignedPartitions;
+    private CancellationToken _stoppingToken;
+    private long _termStartedTicks;
+    private int _consecutiveRecoveryRestarts;
 
     /// <summary>
     /// Сбой, который должен остановить хост.
@@ -53,6 +62,9 @@ public sealed class LeadershipCoordinator(
             return;
         }
 
+        _stoppingToken = stoppingToken;
+        Volatile.Write(ref _assignedPartitions, partitions);
+        Interlocked.Exchange(ref _consecutiveRecoveryRestarts, 0);
         CancelGrantAttempts();
         _ = GrantAsync(partitions, stoppingToken);
     }
@@ -62,6 +74,7 @@ public sealed class LeadershipCoordinator(
     /// </summary>
     public void HandlePartitionsRevoked()
     {
+        Volatile.Write(ref _assignedPartitions, null);
         CancelGrantAttempts();
         try
         {
@@ -77,11 +90,18 @@ public sealed class LeadershipCoordinator(
     /// Остановить доставку лидера; в standby — no-op.
     /// </summary>
     /// <returns>Задача остановки.</returns>
-    public async Task StopTermAsync()
+    public Task StopTermAsync() => StopTermAsync(expectedDelivery: null);
+
+    private async Task StopTermAsync(Task? expectedDelivery)
     {
         await _gate.WaitAsync();
         try
         {
+            if (expectedDelivery is not null && !ReferenceEquals(_deliveryTask, expectedDelivery))
+            {
+                return;
+            }
+
             await StopTermCoreAsync();
         }
         finally
@@ -90,19 +110,27 @@ public sealed class LeadershipCoordinator(
         }
     }
 
-    private async Task GrantAsync(IReadOnlyList<TopicPartition> partitions, CancellationToken stoppingToken)
+    private async Task GrantAsync(
+        IReadOnlyList<TopicPartition> partitions,
+        CancellationToken stoppingToken,
+        bool countFailover = true,
+        TimeSpan initialDelay = default)
     {
         // получение и остановка лидерства взаимоисключающие
         await _gate.WaitAsync(stoppingToken);
 
         try
         {
-            if (IsLeading)
+            if (IsLeading || Volatile.Read(ref _assignedPartitions) is null)
             {
                 return;
             }
 
-            metrics.RegisterFailover();
+            if (countFailover)
+            {
+                metrics.RegisterFailover();
+                _recoveryBackoff.Reset();
+            }
 
             logger.LogInformation(
                 "Получено лидерство (партиции {Partitions} контрольной группы на checkpoint-топике): инициализация транзакционного продюсера — fencing предыдущей эпохи.",
@@ -116,6 +144,21 @@ public sealed class LeadershipCoordinator(
 
             try
             {
+                if (initialDelay > TimeSpan.Zero)
+                {
+                    logger.LogWarning(
+                        "Повторный перезапуск авто-восстановления через {DelaySeconds} с.",
+                        initialDelay.TotalSeconds);
+                    try
+                    {
+                        await Task.Delay(initialDelay, grantCts.Token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return;
+                    }
+                }
+
                 while (true)
                 {
                     AsyncServiceScope? startedScope = null;
@@ -129,6 +172,7 @@ public sealed class LeadershipCoordinator(
 
                         _termCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
                         var processor = startedScope.Value.ServiceProvider.GetRequiredService<OutboxProcessor>();
+                        _termStartedTicks = Stopwatch.GetTimestamp();
                         _deliveryTask = processor.RunAsync(_termCts.Token);
                         IsLeading = true;
                         _termScope = startedScope;
@@ -235,7 +279,35 @@ public sealed class LeadershipCoordinator(
             logger.LogError(
                 exception,
                 "Сработал fencing продюсера — лидерство потеряно.");
-            await StopTermAsync();
+            await StopTermAsync(delivery);
+        }
+        catch (SlotRecoveryRequiredException exception)
+        {
+            logger.LogWarning(
+                exception,
+                "Обнаружена потеря, инвалидация слота или смена ветки кластера — перезапускаю срок лидерства для сверки и авто-восстановления.");
+            var termDuration = Stopwatch.GetElapsedTime(_termStartedTicks);
+            await StopTermAsync(delivery);
+            var partitions = Volatile.Read(ref _assignedPartitions);
+            if (partitions is { Count: > 0 } && !_stoppingToken.IsCancellationRequested)
+            {
+                TimeSpan restartDelay;
+                if (termDuration >= _stableSessionInterval)
+                {
+                    _recoveryBackoff.Reset();
+                    Interlocked.Exchange(ref _consecutiveRecoveryRestarts, 1);
+                    restartDelay = TimeSpan.Zero;
+                }
+                else
+                {
+                    var consecutive = Interlocked.Increment(ref _consecutiveRecoveryRestarts);
+                    restartDelay = consecutive == 1
+                        ? TimeSpan.Zero
+                        : TimeSpan.FromMilliseconds(Math.Max(_recoveryBackoff.NextDelay().TotalMilliseconds, 1));
+                }
+
+                _ = GrantAsync(partitions, _stoppingToken, countFailover: false, initialDelay: restartDelay);
+            }
         }
         catch (Exception exception)
         {
@@ -282,6 +354,10 @@ public sealed class LeadershipCoordinator(
             {
                 // финальное сохранение уже невозможно: неподтверждённый прогресс
                 // доставит новый лидер
+            }
+            catch (SlotRecoveryRequiredException)
+            {
+                // остановка срока ради перезапуска через авто-восстановление из партиций
             }
             catch (OperationCanceledException)
             {
