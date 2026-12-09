@@ -246,7 +246,7 @@ services:
         until psql -h haproxy -U postgres -d postgres -tAc "SELECT pg_is_in_recovery()" 2>/dev/null | grep -q f; do
           sleep 2
         done
-        for f in /init/00-roles.sql /init/01-appdb-objects.sql /init/02-sync-slots.sql /init/04-wal-messages.sql; do
+        for f in /init/00-roles.sql /init/01-appdb-objects.sql /init/02-sync-slots.sql /init/04-wal-messages.sql /init/05-partition-backup.sql; do
           echo "[init-db] Applying $$f"
           psql -v ON_ERROR_STOP=1 -h haproxy -U postgres -d postgres \
             -v sys_writer_password="$$SYS_WRITER_PASSWORD" \
@@ -390,6 +390,7 @@ services:
       WRITER__DEFAULTS__PARALLELISM: "4"
       WRITER__DEFAULTS__BATCHSIZE: "100"
       WRITER__DEFAULTS__WALMESSAGEPREFIX: "${WRITER__DEFAULTS__WALMESSAGEPREFIX:-outbox}"
+      WRITER__DEFAULTS__WRITEBACKUPTABLE: "${WRITER__DEFAULTS__WRITEBACKUPTABLE:-true}"
     networks: [outbox-net]
     ports:
       - "${WRITER_HTTP_PORT:-18080}:8080"
@@ -476,6 +477,11 @@ services:
       CDCOUTBOX__PROCESSOR__BACKOFFRESETSESSIONSECONDS: "30"
       CDCOUTBOX__PROCESSOR__FINALCHECKPOINTWAITSECONDS: "15"
       CDCOUTBOX__PROCESSOR__SHUTDOWNTIMEOUTSECONDS: "30"
+      CDCOUTBOX__PARTITIONS__ENABLED: "${CDCOUTBOX__PARTITIONS__ENABLED:-true}"
+      CDCOUTBOX__PARTITIONS__PRECREATEHOURS: "${CDCOUTBOX__PARTITIONS__PRECREATEHOURS:-48}"
+      CDCOUTBOX__PARTITIONS__MAINTENANCEINTERVALMINUTES: "${CDCOUTBOX__PARTITIONS__MAINTENANCEINTERVALMINUTES:-15}"
+      CDCOUTBOX__PARTITIONS__SEALGRACEMINUTES: "${CDCOUTBOX__PARTITIONS__SEALGRACEMINUTES:-5}"
+      CDCOUTBOX__PARTITIONS__RETENTIONHOURS: "${CDCOUTBOX__PARTITIONS__RETENTIONHOURS:-0}"
     networks: [outbox-net]
     ports:
       - "${CDC_OUTBOX_1_HTTP_PORT:-18084}:8080"
@@ -492,6 +498,7 @@ services:
     stop_grace_period: 45s
     depends_on:
       haproxy: {condition: service_healthy}
+      init-db: {condition: service_completed_successfully}
       kafka1: {condition: service_healthy}
       kafka2: {condition: service_healthy}
       kafka3: {condition: service_healthy}
@@ -518,6 +525,7 @@ services:
     stop_grace_period: 45s
     depends_on:
       haproxy: {condition: service_healthy}
+      init-db: {condition: service_completed_successfully}
       kafka1: {condition: service_healthy}
       kafka2: {condition: service_healthy}
       kafka3: {condition: service_healthy}

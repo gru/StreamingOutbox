@@ -96,6 +96,128 @@ public sealed class OutboxPublisher(
     }
 
     /// <summary>
+    /// Опубликовать пачку сообщений, дочитанных из страховочных часовых партиций при 24/7 авто-восстановлении,
+    /// одной атомарной транзакцией Kafka (acks=all).
+    /// </summary>
+    /// <param name="messages">Сообщения, вычитанные из снапшота партиций.</param>
+    /// <param name="cancellationToken">Токен остановки.</param>
+    /// <returns>Задача публикации пачки восстановления.</returns>
+    public async Task PublishRecoveryBatchAsync(
+        IReadOnlyList<OutboxMessage> messages,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(messages);
+        if (messages.Count == 0)
+        {
+            return;
+        }
+
+        var parsedHeaders = new Headers[messages.Count];
+        var batch = new List<PendingMessage>(messages.Count);
+        for (var i = 0; i < messages.Count; i++)
+        {
+            try
+            {
+                parsedHeaders[i] = ParseHeaders(messages[i].Headers);
+            }
+            catch (FormatException exception)
+            {
+                throw new StartupCheckException(
+                    $"Заголовки сообщения {messages[i].Id} из страховочной таблицы не разбираются: '{messages[i].Headers}' — " +
+                    "авто-восстановление остановлено во избежание бесконечного цикла дубликатов.",
+                    exception);
+            }
+
+            batch.Add(new PendingMessage(messages[i]));
+        }
+
+        try
+        {
+            producer.BeginTransaction();
+        }
+        catch (Exception exception) when (Fencing.IsFenced(exception))
+        {
+            throw new LeadershipLostException(
+                "Открытие транзакции публикации пачки восстановления отклонено: сработал fencing продюсера — лидерство потеряно.",
+                exception);
+        }
+
+        var pendingDecremented = new bool[batch.Count];
+        var latencies = new double[batch.Count];
+        var ages = new double[batch.Count];
+        try
+        {
+            for (var i = 0; i < batch.Count; i++)
+            {
+                var pending = batch[i];
+                var kafkaMessage = new Message<byte[], byte[]>
+                {
+                    Key = pending.Message.Key,
+                    Value = pending.Message.Body,
+                    Headers = parsedHeaders[i],
+                    Timestamp = new Timestamp(pending.Message.CreatedAt, TimestampType.CreateTime),
+                };
+                pending.StartedTicks = Stopwatch.GetTimestamp();
+                metrics.AdjustPendingEvents(1);
+                try
+                {
+                    pending.Delivery = pending.Message.Partition is { } partition
+                        ? producer.ProduceAsync(
+                            new TopicPartition(pending.Message.Topic, new Partition(partition)),
+                            kafkaMessage,
+                            cancellationToken)
+                        : producer.ProduceAsync(pending.Message.Topic, kafkaMessage, cancellationToken);
+                }
+                catch (Exception)
+                {
+                    metrics.AdjustPendingEvents(-1);
+                    throw;
+                }
+            }
+
+            for (var i = 0; i < batch.Count; i++)
+            {
+                var pending = batch[i];
+                try
+                {
+                    await pending.Delivery!;
+                }
+                finally
+                {
+                    metrics.AdjustPendingEvents(-1);
+                    pendingDecremented[i] = true;
+                }
+
+                latencies[i] = Stopwatch.GetElapsedTime(pending.StartedTicks).TotalSeconds;
+                ages[i] = AgeSeconds(pending.Message.CreatedAt, timeProvider.GetUtcNow().UtcDateTime);
+            }
+
+            producer.CommitTransaction(OutboxProducerConfig.TransactionOperationTimeout);
+        }
+        catch (Exception exception) when (Fencing.IsFenced(exception))
+        {
+            ReleasePendingCounters(batch, pendingDecremented);
+            TryAbortTransaction();
+            throw new LeadershipLostException(
+                "Публикация пачки восстановления отклонена: сработал fencing продюсера — лидерство потеряно.",
+                exception);
+        }
+        catch (Exception)
+        {
+            ReleasePendingCounters(batch, pendingDecremented);
+            TryAbortTransaction();
+            throw;
+        }
+
+        for (var i = 0; i < batch.Count; i++)
+        {
+            metrics.RegisterSentMessage();
+            metrics.ObservePublishLatency(latencies[i]);
+            metrics.ObserveMessageAge(ages[i]);
+        }
+    }
+
+    /// <summary>
     /// Один такт цикла публикации; false — канал завершён и очередь повторов пуста.
     /// </summary>
     private async Task<bool> CycleAsync(
@@ -273,7 +395,9 @@ public sealed class OutboxPublisher(
             if (allDelivered && deliveredLsn is { } watermark
                 && CheckpointDue() && watermark > progress.CheckpointedPosition)
             {
-                await checkpointStore.ProduceInTransactionAsync(watermark, cancellationToken);
+                await checkpointStore.ProduceInTransactionAsync(
+                    new CheckpointState(watermark, progress.SystemIdentifier, progress.Timeline),
+                    cancellationToken);
                 checkpointPlanned = true;
             }
 
@@ -367,9 +491,10 @@ public sealed class OutboxPublisher(
     private async Task SaveIdleCheckpointAsync(RetryBackoff checkpointBackoff, CancellationToken cancellationToken)
     {
         var target = progress.DeliveredPosition;
+        var state = new CheckpointState(target, progress.SystemIdentifier, progress.Timeline);
         try
         {
-            await checkpointStore.SaveTransactionAsync(target, cancellationToken);
+            await checkpointStore.SaveTransactionAsync(state, cancellationToken);
         }
         catch (Exception exception) when (Fencing.IsFenced(exception))
         {
@@ -419,9 +544,10 @@ public sealed class OutboxPublisher(
         }
 
         var target = progress.DeliveredPosition;
+        var state = new CheckpointState(target, progress.SystemIdentifier, progress.Timeline);
         try
         {
-            await checkpointStore.SaveTransactionAsync(target, CancellationToken.None);
+            await checkpointStore.SaveTransactionAsync(state, CancellationToken.None);
             progress.MarkCheckpointed(target, timeProvider.GetUtcNow().UtcDateTime);
             metrics.RegisterCheckpointSaved();
         }
@@ -503,10 +629,10 @@ public sealed class OutboxPublisher(
 
     private static Headers ParseHeaders(string value)
     {
-        Dictionary<string, string>? parsed;
+        Dictionary<string, string?>? parsed;
         try
         {
-            parsed = JsonSerializer.Deserialize<Dictionary<string, string>>(value);
+            parsed = JsonSerializer.Deserialize<Dictionary<string, string?>>(value);
         }
         catch (JsonException exception)
         {
@@ -521,10 +647,27 @@ public sealed class OutboxPublisher(
         var headers = new Headers();
         foreach (var (name, headerValue) in parsed)
         {
+            if (headerValue is null)
+            {
+                throw new FormatException($"Поле headers: значение заголовка '{name}' не может быть null.");
+            }
+
             headers.Add(name, Encoding.UTF8.GetBytes(headerValue));
         }
 
         return headers;
+    }
+
+    private void ReleasePendingCounters(List<PendingMessage> batch, bool[] pendingDecremented)
+    {
+        for (var i = 0; i < batch.Count; i++)
+        {
+            if (batch[i].Delivery is not null && !pendingDecremented[i])
+            {
+                metrics.AdjustPendingEvents(-1);
+                pendingDecremented[i] = true;
+            }
+        }
     }
 
     private static double AgeSeconds(DateTime createdAt, DateTime now)

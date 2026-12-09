@@ -160,4 +160,24 @@ public sealed class OutboxMetricsTests
         text.ShouldContain("# HELP outbox_failovers_total");
         text.ShouldContain("outbox_failovers_total{slot=\"it_slot\"} 2");
     }
+
+    [Fact]
+    public async Task PartitionAndRecoveryMetrics_ExposeSamples()
+    {
+        var registry = new CollectorRegistry();
+        var metrics = new OutboxMetrics(registry, slotName: "it_slot");
+
+        metrics.SetFuturePartitionsCount(48);
+        metrics.RegisterPartitionsCreated(49);
+        metrics.RegisterPartitionsDropped(2);
+        metrics.RegisterPartitionAutoRecovery();
+        metrics.RegisterPartitionRecoveredMessages(150);
+
+        var text = await MetricsExport.ExportAsync(registry);
+        text.ShouldContain("outbox_future_partitions_count{slot=\"it_slot\"} 48");
+        text.ShouldContain("outbox_partitions_created_total{slot=\"it_slot\"} 49");
+        text.ShouldContain("outbox_partitions_dropped_total{slot=\"it_slot\"} 2");
+        text.ShouldContain("outbox_partition_auto_recoveries_total{slot=\"it_slot\"} 1");
+        text.ShouldContain("outbox_partition_recovered_messages_total{slot=\"it_slot\"} 150");
+    }
 }

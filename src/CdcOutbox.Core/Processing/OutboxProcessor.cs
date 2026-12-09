@@ -3,20 +3,25 @@ using System.Threading.Channels;
 using CdcOutbox.Core.Configuration;
 using CdcOutbox.Core.Kafka;
 using CdcOutbox.Core.Metrics;
+using CdcOutbox.Core.Partitions;
 using CdcOutbox.Core.Redundancy;
 using CdcOutbox.Core.Replication;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using Npgsql;
 
 namespace CdcOutbox.Core.Processing;
 
 /// <summary>
-/// Реализует цикл доставки: чтение из слота и сохранение в Kafka.
+/// Реализует цикл доставки: чтение из слота, сохранение в Kafka и фоновое обслуживание страховочных партиций.
 /// </summary>
 public sealed class OutboxProcessor(
     IOutboxSlotReader reader,
     OutboxPublisher publisher,
+    IOutboxSlotCatalog slotCatalog,
+    OutboxPartitionMaintenanceWorker partitionMaintenance,
     IOptions<ProcessorOptions> processorOptions,
+    IOptions<PartitionOptions> partitionOptions,
     OutboxMetrics metrics,
     ILogger<OutboxProcessor> logger)
 {
@@ -24,6 +29,7 @@ public sealed class OutboxProcessor(
     private readonly TimeSpan _retryDelay = TimeSpan.FromSeconds(processorOptions.Value.RetryDelaySeconds);
     private readonly TimeSpan _maxRetryDelay = TimeSpan.FromSeconds(processorOptions.Value.MaxRetryDelaySeconds);
     private readonly TimeSpan _stableSessionInterval = TimeSpan.FromSeconds(processorOptions.Value.BackoffResetSessionSeconds);
+    private readonly bool _partitionsEnabled = partitionOptions.Value.Enabled;
 
     /// <summary>
     /// Запустить цикл доставки.
@@ -37,10 +43,11 @@ public sealed class OutboxProcessor(
 
         // публикация: отменяется последней — после дренирования канала
         using var publisherCts = new CancellationTokenSource();
-        // чтение: отменяется остановкой доставки или сбоем публикации
+        // чтение и обслуживание партиций: отменяются остановкой доставки или сбоем публикации
         using var faultCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
 
         var publishing = publisher.PublishAsync(channel.Reader, publisherCts.Token);
+        var maintenance = partitionMaintenance.RunAsync(faultCts.Token);
 
         _ = CancelReadingOnPublishFailureAsync(publishing, faultCts);
 
@@ -71,6 +78,12 @@ public sealed class OutboxProcessor(
                     // отмена (потеря лидерства или сбой публикации) — штатный выход без метрики ошибок
                     break;
                 }
+                catch (SlotRecoveryRequiredException exception)
+                {
+                    // смена system_identifier на соединении репликации — немедленный перезапуск срока через OutboxStartupChecks
+                    logger.LogWarning(exception, "Требуется перезапуск срока лидерства и сверка/восстановление слота.");
+                    throw;
+                }
                 catch (Exception exception)
                 {
                     failure = exception;
@@ -87,7 +100,7 @@ public sealed class OutboxProcessor(
                 {
                     metrics.RegisterError();
 
-                    HandleReadingFailure(error, delay);
+                    await HandleReadingFailureAsync(error, delay, faultCts.Token);
                 }
 
                 try
@@ -102,6 +115,9 @@ public sealed class OutboxProcessor(
         }
         finally
         {
+            await faultCts.CancelAsync();
+            await SwallowMaintenanceAsync(maintenance);
+
             // ридер уже завершил канал при отмене — TryComplete безопасен при любом порядке
             channel.Writer.TryComplete();
             try
@@ -123,9 +139,38 @@ public sealed class OutboxProcessor(
         }
     }
 
-    private void HandleReadingFailure(Exception error, TimeSpan delay)
+    private async Task HandleReadingFailureAsync(Exception error, TimeSpan delay, CancellationToken cancellationToken)
     {
         var issue = OutboxSlotReader.FindReadingIssue(error);
+
+        if (_partitionsEnabled)
+        {
+            if (issue.Kind == ReadingIssueKind.SlotInvalidated)
+            {
+                logger.LogWarning(
+                    error,
+                    "Обнаружена инвалидация слота: {Issue} Запускаю автоматическое восстановление из страховочных партиций.",
+                    issue.Description);
+                throw new SlotRecoveryRequiredException($"Слот инвалидирован: {issue.Description}", error);
+            }
+
+            if (issue.Kind == ReadingIssueKind.SlotMissing ||
+                error is PostgresException { SqlState: PostgresErrorCodes.ObjectNotInPrerequisiteState })
+            {
+                var confirmedReason = await ConfirmPrimarySlotLossAsync(cancellationToken);
+                if (confirmedReason is not null)
+                {
+                    logger.LogWarning(
+                        error,
+                        "Потеря слота подтверждена на primary ({Reason}) — запускаю автоматическое восстановление из страховочных партиций.",
+                        confirmedReason);
+                    throw new SlotRecoveryRequiredException(
+                        $"Потеря слота подтверждена на primary ({confirmedReason}).",
+                        error);
+                }
+            }
+        }
+
         if (issue.IsTerminal)
         {
             logger.LogCritical(
@@ -141,6 +186,57 @@ public sealed class OutboxProcessor(
             "Чтение слота прервано: {Issue} Повтор через {DelaySeconds} с.",
             issue.Description,
             delay.TotalSeconds);
+    }
+
+    private async Task<string?> ConfirmPrimarySlotLossAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (await slotCatalog.IsInRecoveryAsync(cancellationToken))
+            {
+                return null;
+            }
+
+            var slot = await slotCatalog.FindSlotAsync(cancellationToken);
+            if (slot is null)
+            {
+                return "слот отсутствует в pg_replication_slots на primary";
+            }
+
+            if (slot.IsInvalidated)
+            {
+                return $"слот инвалидирован в pg_replication_slots (wal_status={slot.WalStatus ?? "<пусто>"}, " +
+                       $"invalidation_reason={slot.InvalidationReason ?? "<пусто>"})";
+            }
+
+            return null;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception catalogException)
+        {
+            logger.LogWarning(
+                catalogException,
+                "Не удалось проверить состояние слота в pg_replication_slots — продолжаю повторные попытки подключения.");
+            return null;
+        }
+    }
+
+    private async Task SwallowMaintenanceAsync(Task maintenance)
+    {
+        try
+        {
+            await maintenance;
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception exception)
+        {
+            logger.LogWarning(exception, "Фоновое обслуживание партиций завершилось с ошибкой при остановке.");
+        }
     }
 
     private static async Task CancelReadingOnPublishFailureAsync(Task publishing, CancellationTokenSource readingCts)

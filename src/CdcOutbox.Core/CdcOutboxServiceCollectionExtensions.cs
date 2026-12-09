@@ -1,6 +1,7 @@
 using CdcOutbox.Core.Configuration;
 using CdcOutbox.Core.Kafka;
 using CdcOutbox.Core.Metrics;
+using CdcOutbox.Core.Partitions;
 using CdcOutbox.Core.Processing;
 using CdcOutbox.Core.Redundancy;
 using CdcOutbox.Core.Replication;
@@ -42,6 +43,11 @@ public static class CdcOutboxServiceCollectionExtensions
             .ValidateDataAnnotations()
             .ValidateOnStart();
 
+        services.AddOptions<PartitionOptions>()
+            .Bind(configuration.GetSection(PartitionOptions.ConfigurationSection))
+            .ValidateDataAnnotations()
+            .ValidateOnStart();
+
         services.AddSingleton<IAdminClient>(sp =>
         {
             var kafka = sp.GetRequiredService<IOptions<KafkaOptions>>().Value;
@@ -54,6 +60,8 @@ public static class CdcOutboxServiceCollectionExtensions
             return new ProducerBuilder<byte[], byte[]>(OutboxProducerConfig.Build(kafka, slotName)).Build();
         });
         services.AddSingleton<OutboxSlotProvisioner>();
+        services.AddSingleton<IOutboxSlotCatalog>(sp => sp.GetRequiredService<OutboxSlotProvisioner>());
+        services.AddSingleton<IPartitionRegistryClient, PartitionRegistryClient>();
         services.AddSingleton<PublicationVerifier>();
         services.AddSingleton<CheckpointTopicVerifier>();
         services.AddScoped<CheckpointStore>();
@@ -63,6 +71,8 @@ public static class CdcOutboxServiceCollectionExtensions
         services.AddScoped<OutboxSlotReader>();
         services.AddScoped<IOutboxSlotReader>(sp => sp.GetRequiredService<OutboxSlotReader>());
         services.AddScoped<OutboxPublisher>();
+        services.AddScoped<OutboxPartitionMaintenanceWorker>();
+        services.AddScoped<PartitionRecoveryService>();
         services.AddScoped<OutboxProcessor>();
         services.AddScoped<IOutboxStartupChecks, OutboxStartupChecks>();
         services.AddSingleton(sp => new OutboxMetrics(

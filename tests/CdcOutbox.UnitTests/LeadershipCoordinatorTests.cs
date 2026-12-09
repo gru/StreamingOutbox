@@ -4,6 +4,7 @@ using CdcOutbox.Core;
 using CdcOutbox.Core.Configuration;
 using CdcOutbox.Core.Kafka;
 using CdcOutbox.Core.Metrics;
+using CdcOutbox.Core.Partitions;
 using CdcOutbox.Core.Processing;
 using CdcOutbox.Core.Redundancy;
 using CdcOutbox.Core.Replication;
@@ -227,6 +228,59 @@ public sealed class LeadershipCoordinatorTests
     }
 
     [Fact]
+    public async Task SlotRecoveryRequired_RestartsTermWithFreshProducerAndRunsStartupChecksAgain()
+    {
+        var readerCalls = 0;
+        var harness = new Harness(
+            messages: [CreateMessage(0x100)],
+            partitionsEnabled: true,
+            failureFactory: () => ++readerCalls == 1
+                ? new PostgresException(
+                    "logical replication slot \"outbox_slot\" has been invalidated due to WAL removal",
+                    "ERROR", "ERROR", PostgresErrorCodes.ObjectNotInPrerequisiteState)
+                : null);
+
+        harness.Coordinator.HandlePartitionsAssigned(Partitions(), CancellationToken.None);
+        var recovered = await TestWait.WaitForAsync(
+            () => harness.Checks.Invocations >= 2 && harness.Reader.Held.Task.IsCompleted,
+            TimeSpan.FromSeconds(10));
+
+        recovered.ShouldBeTrue();
+        harness.Coordinator.Fatal.IsCompleted.ShouldBeFalse();
+        harness.Coordinator.IsLeading.ShouldBeTrue();
+        harness.Producers.Count.ShouldBe(2);
+        harness.Producers[0].Disposed.ShouldBeTrue();
+        var exported = await MetricsExport.ExportAsync(harness.Registry);
+        exported.ShouldContain("outbox_failovers_total{slot=\"it_slot\"} 1");
+        harness.Coordinator.HandlePartitionsRevoked();
+    }
+
+    [Fact]
+    public async Task SlotRecoveryRequired_RepeatedFastRestarts_AppliesBackoffInsteadOfHotLoop()
+    {
+        var readerCalls = 0;
+        var harness = new Harness(
+            messages: [CreateMessage(0x100)],
+            retryDelaySeconds: 1,
+            partitionsEnabled: true,
+            failureFactory: () => ++readerCalls <= 2
+                ? new SlotRecoveryRequiredException("повторяющаяся смена timeline")
+                : null);
+
+        var started = System.Diagnostics.Stopwatch.StartNew();
+        harness.Coordinator.HandlePartitionsAssigned(Partitions(), CancellationToken.None);
+        var settled = await TestWait.WaitForAsync(
+            () => harness.Checks.Invocations >= 3 && harness.Reader.Held.Task.IsCompleted,
+            TimeSpan.FromSeconds(10));
+
+        settled.ShouldBeTrue();
+        // 1-й перезапуск мгновенный, 2-й подряд — через RetryBackoff (~1 с), без 0 мс hot-loop
+        started.Elapsed.ShouldBeGreaterThanOrEqualTo(TimeSpan.FromMilliseconds(700));
+        harness.Producers.Count.ShouldBe(3);
+        harness.Coordinator.HandlePartitionsRevoked();
+    }
+
+    [Fact]
     public async Task RevokeDuringStartupRetries_StopsAttempts_WithoutDeadlock()
     {
         var harness = new Harness(retryDelaySeconds: 1);
@@ -265,14 +319,19 @@ public sealed class LeadershipCoordinatorTests
             Func<Exception?>? onCommit = null,
             Func<Exception?>? onInit = null,
             int retryDelaySeconds = 1,
-            Exception? failure = null)
+            Exception? failure = null,
+            bool partitionsEnabled = false,
+            Func<Exception?>? failureFactory = null)
         {
             Registry = new CollectorRegistry();
             Metrics = new OutboxMetrics(Registry, slotName: "it_slot");
-            Reader = new FakeSlotReader(messages, failure);
+            Reader = new FakeSlotReader(messages, failureFactory ?? (() => failure));
             Checks = new RecordingStartupChecks();
 
             var processorOptions = Options.Create(new ProcessorOptions { RetryDelaySeconds = retryDelaySeconds });
+            var partitionOptions = Options.Create(new PartitionOptions { Enabled = partitionsEnabled });
+            var slotCatalog = new FakeSlotCatalog();
+            var registryClient = new NoOpPartitionRegistryClient();
             var services = new ServiceCollection();
             // продюсер — сервис периода лидерства, как в хосте: свежий экземпляр
             // на скоуп каждого периода лидерства (резолвят координатор и публикатор)
@@ -298,10 +357,21 @@ public sealed class LeadershipCoordinatorTests
                 sp.GetRequiredService<ReplicationProgress>(),
                 sp.GetRequiredService<CheckpointStore>(),
                 NullLogger<OutboxPublisher>.Instance));
+            services.AddScoped(sp => new OutboxPartitionMaintenanceWorker(
+                registryClient,
+                slotCatalog,
+                sp.GetRequiredService<ReplicationProgress>(),
+                partitionOptions,
+                TimeProvider.System,
+                Metrics,
+                NullLogger<OutboxPartitionMaintenanceWorker>.Instance));
             services.AddScoped(sp => new OutboxProcessor(
                 Reader,
                 sp.GetRequiredService<OutboxPublisher>(),
+                slotCatalog,
+                sp.GetRequiredService<OutboxPartitionMaintenanceWorker>(),
                 processorOptions,
+                partitionOptions,
                 Metrics,
                 NullLogger<OutboxProcessor>.Instance));
             var provider = services.BuildServiceProvider();
@@ -343,7 +413,7 @@ public sealed class LeadershipCoordinatorTests
         }
     }
 
-    private sealed class FakeSlotReader(OutboxMessage[]? messages = null, Exception? failure = null)
+    private sealed class FakeSlotReader(OutboxMessage[]? messages = null, Func<Exception?>? failureFactory = null)
         : IOutboxSlotReader
     {
         public TaskCompletionSource Held { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -353,7 +423,7 @@ public sealed class LeadershipCoordinatorTests
         public async Task ReadAsync(ChannelWriter<OutboxMessage> output, CancellationToken cancellationToken)
         {
             Sessions++;
-            if (failure is not null)
+            if (failureFactory?.Invoke() is { } failure)
             {
                 throw failure;
             }
@@ -366,5 +436,32 @@ public sealed class LeadershipCoordinatorTests
             Held.TrySetResult();
             await Task.Delay(Timeout.Infinite, cancellationToken);
         }
+    }
+
+    private sealed class FakeSlotCatalog : IOutboxSlotCatalog
+    {
+        public Task<SlotCatalogEntry?> FindSlotAsync(CancellationToken cancellationToken) =>
+            Task.FromResult<SlotCatalogEntry?>(new SlotCatalogEntry("pgoutput", true, "reserved"));
+
+        public Task<bool> IsInRecoveryAsync(CancellationToken cancellationToken) => Task.FromResult(false);
+
+        public Task<long> GetSystemIdentifierAsync(CancellationToken cancellationToken) => Task.FromResult(1001L);
+    }
+
+    private sealed class NoOpPartitionRegistryClient : IPartitionRegistryClient
+    {
+        public Task<PartitionEnsureResult> EnsurePartitionsAsync(int precreateHours, CancellationToken cancellationToken) =>
+            Task.FromResult(new PartitionEnsureResult(0, precreateHours));
+
+        public Task<int> SealClosedPartitionsAsync(int sealGraceMinutes, CancellationToken cancellationToken) =>
+            Task.FromResult(0);
+
+        public Task<int> DropDeliveredPartitionsAsync(
+            ulong checkpointLsn,
+            long expectedSystemIdentifier,
+            int expectedTimeline,
+            int retentionHours,
+            CancellationToken cancellationToken) =>
+            Task.FromResult(0);
     }
 }

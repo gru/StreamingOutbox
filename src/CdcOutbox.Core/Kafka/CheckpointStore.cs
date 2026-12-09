@@ -34,14 +34,19 @@ public sealed class CheckpointStore(
     private readonly TimeSpan _pollTimeout = TimeSpan.FromSeconds(kafkaOptions.Value.CheckpointPollTimeoutSeconds);
 
     /// <summary>
-    /// Добавляет checkpoint-запись в открытую транзакцию продюсера.
+    /// Добавляет расширенную checkpoint-запись (LSN + system_identifier) в открытую транзакцию продюсера.
     /// </summary>
-    /// <param name="lsn">Позиция слота.</param>
+    /// <param name="state">Состояние контрольной точки.</param>
     /// <param name="cancellationToken">Токен остановки.</param>
     /// <returns>Задача производства записи.</returns>
-    public async Task ProduceInTransactionAsync(ulong lsn, CancellationToken cancellationToken)
+    public async Task ProduceInTransactionAsync(CheckpointState state, CancellationToken cancellationToken)
     {
-        var record = new CheckpointRecord(_slotName, LsnText.Format(lsn), timeProvider.GetUtcNow().UtcDateTime);
+        var record = new CheckpointRecord(
+            _slotName,
+            LsnText.Format(state.Lsn),
+            timeProvider.GetUtcNow().UtcDateTime,
+            state.SystemIdentifier,
+            state.Timeline);
         var message = new Message<byte[], byte[]>
         {
             Key = _slotKey,
@@ -57,12 +62,21 @@ public sealed class CheckpointStore(
     /// <param name="lsn">Позиция слота.</param>
     /// <param name="cancellationToken">Токен остановки.</param>
     /// <returns>Задача сохранения.</returns>
-    public async Task SaveTransactionAsync(ulong lsn, CancellationToken cancellationToken)
+    public Task SaveTransactionAsync(ulong lsn, CancellationToken cancellationToken) =>
+        SaveTransactionAsync(new CheckpointState(lsn), cancellationToken);
+
+    /// <summary>
+    /// Сохраняет расширенный checkpoint отдельной транзакцией продюсера.
+    /// </summary>
+    /// <param name="state">Состояние контрольной точки.</param>
+    /// <param name="cancellationToken">Токен остановки.</param>
+    /// <returns>Задача сохранения.</returns>
+    public async Task SaveTransactionAsync(CheckpointState state, CancellationToken cancellationToken)
     {
         producer.BeginTransaction();
         try
         {
-            await ProduceInTransactionAsync(lsn, cancellationToken);
+            await ProduceInTransactionAsync(state, cancellationToken);
             producer.CommitTransaction(OutboxProducerConfig.TransactionOperationTimeout);
         }
         catch (Exception)
@@ -75,15 +89,23 @@ public sealed class CheckpointStore(
             "Checkpoint слота '{SlotName}' сохранён транзакцией ({Topic}): LSN {Lsn}.",
             _slotName,
             _kafka.CheckpointTopic,
-            LsnText.Format(lsn));
+            LsnText.Format(state.Lsn));
     }
 
     /// <summary>
-    /// Возвращает последний сохранённый checkpoint слота.
+    /// Возвращает последний сохранённый checkpoint слота (только LSN).
     /// </summary>
     /// <param name="cancellationToken">Токен остановки.</param>
     /// <returns>Позиция последнего checkpoint; null, если сохранений не было.</returns>
-    public ulong? ReadLatest(CancellationToken cancellationToken)
+    public ulong? ReadLatest(CancellationToken cancellationToken) =>
+        ReadLatestState(cancellationToken)?.Lsn;
+
+    /// <summary>
+    /// Возвращает полное состояние последнего сохранённого checkpoint слота.
+    /// </summary>
+    /// <param name="cancellationToken">Токен остановки.</param>
+    /// <returns>Состояние контрольной точки; null, если сохранений не было.</returns>
+    public CheckpointState? ReadLatestState(CancellationToken cancellationToken)
     {
         using var consumer = new ConsumerBuilder<byte[], byte[]>(
             OutboxProducerConfig.BuildCheckpointConsumerConfig(_kafka)).Build();
@@ -92,6 +114,7 @@ public sealed class CheckpointStore(
 
         var deadline = timeProvider.GetUtcNow() + _readTimeout;
         ConsumeResult<byte[], byte[]>? latest = null;
+        var reachedEnd = false;
         while (timeProvider.GetUtcNow() < deadline)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -111,6 +134,7 @@ public sealed class CheckpointStore(
             {
                 if (ReachedEnd(consumer, partition))
                 {
+                    reachedEnd = true;
                     break;
                 }
 
@@ -119,18 +143,27 @@ public sealed class CheckpointStore(
 
             if (IsCheckpointKey(result.Message.Key))
             {
-                latest = result;
+                latest = result.Message.Value is null ? null : result;
             }
         }
 
+        if (!reachedEnd && !ReachedEnd(consumer, partition))
+        {
+            throw new InvalidOperationException(
+                $"Чтение checkpoint-стора '{_kafka.CheckpointTopic}' не достигло конца партиции за {_readTimeout.TotalSeconds:0.#} с — повторная попытка.");
+        }
+
         // cleanup.policy=compact оставляет для ключа последнюю запись — она и есть текущий checkpoint
-        return latest is null ? null : DecodeValue(latest.Message.Value, latest.Offset.Value);
+        return latest is null ? null : DecodeState(latest.Message.Value, latest.Offset.Value);
     }
 
     internal static byte[] EncodeValue(CheckpointRecord record) =>
         JsonSerializer.SerializeToUtf8Bytes(record, JsonOptions);
 
-    internal static ulong DecodeValue(byte[] value, long offset)
+    internal static ulong DecodeValue(byte[] value, long offset) =>
+        DecodeState(value, offset).Lsn;
+
+    internal static CheckpointState DecodeState(byte[] value, long offset)
     {
         CheckpointRecord? record;
         try
@@ -150,7 +183,7 @@ public sealed class CheckpointStore(
                 $"Запись checkpoint (offset {offset}) не содержит корректный LSN: '{record?.Lsn ?? "<пусто>"}'.");
         }
 
-        return lsn;
+        return new CheckpointState(lsn, record?.SystemIdentifier, record?.Timeline);
     }
 
     private void TryAbort()
@@ -173,9 +206,19 @@ public sealed class CheckpointStore(
     private static bool ReachedEnd(IConsumer<byte[], byte[]> consumer, TopicPartition partition)
     {
         var watermarks = consumer.GetWatermarkOffsets(partition);
+        if (watermarks.High == Offset.Unset)
+        {
+            return false;
+        }
+
         var position = consumer.Position(partition);
         return position == Offset.Unset ? watermarks.Low == watermarks.High : position >= watermarks.High;
     }
 
-    internal sealed record CheckpointRecord(string SlotName, string Lsn, DateTime SavedAtUtc);
+    internal sealed record CheckpointRecord(
+        string SlotName,
+        string Lsn,
+        DateTime SavedAtUtc,
+        long? SystemIdentifier = null,
+        int? Timeline = null);
 }

@@ -52,4 +52,10 @@ public sealed class LoadProfileDefaults
     /// Префикс логических WAL-сообщений прогона.
     /// </summary>
     public string WalMessagePrefix { get; set; } = "outbox";
+
+    /// <summary>
+    /// Дублировать сообщения батча в страховочную партиционированную таблицу outbox.messages_partitioned
+    /// в той же транзакции, что и outbox.emit_frame.
+    /// </summary>
+    public bool WriteBackupTable { get; set; }
 }

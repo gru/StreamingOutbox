@@ -1,6 +1,9 @@
 using CdcOutbox.Core;
 using CdcOutbox.Core.Configuration;
+using CdcOutbox.Core.Partitions;
+using CdcOutbox.Core.Processing;
 using CdcOutbox.Core.Redundancy;
+using CdcOutbox.Core.Replication;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -13,7 +16,7 @@ namespace CdcOutbox.UnitTests;
 public sealed class CdcOutboxServiceCollectionExtensionsTests
 {
     [Fact]
-    public void AddCdcOutbox_ResolvesLeadershipArbiter_WithSlotOptions()
+    public async Task AddCdcOutbox_ResolvesLeadershipArbiter_WithSlotOptions()
     {
         var configuration = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
@@ -28,11 +31,20 @@ public sealed class CdcOutboxServiceCollectionExtensionsTests
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddCdcOutbox(configuration);
-        using var provider = services.BuildServiceProvider();
+        await using var provider = services.BuildServiceProvider();
 
         // арбитр — hosted-сервис: резолвится из контейнера вместе с зависимостью
         // IOptions<ReplicationOptions> — имя слота, основа контрольной группы
         provider.GetServices<IHostedService>().OfType<LeadershipArbiter>().ShouldHaveSingleItem();
         provider.GetRequiredService<IOptions<ReplicationOptions>>().Value.SlotName.ShouldBe("it_slot");
+        provider.GetRequiredService<IOptions<PartitionOptions>>().Value.Enabled.ShouldBeFalse();
+        provider.GetRequiredService<IOutboxSlotCatalog>().ShouldBeOfType<OutboxSlotProvisioner>();
+        provider.GetRequiredService<IPartitionRegistryClient>().ShouldBeOfType<PartitionRegistryClient>();
+
+        await using var scope = provider.CreateAsyncScope();
+        scope.ServiceProvider.GetRequiredService<OutboxPartitionMaintenanceWorker>().ShouldNotBeNull();
+        scope.ServiceProvider.GetRequiredService<PartitionRecoveryService>().ShouldNotBeNull();
+        scope.ServiceProvider.GetRequiredService<IOutboxStartupChecks>().ShouldBeOfType<OutboxStartupChecks>();
+        scope.ServiceProvider.GetRequiredService<OutboxProcessor>().ShouldNotBeNull();
     }
 }

@@ -61,8 +61,8 @@ Failover-слот (`pgoutput`, `failover => true`) сервис создаёт �
 
 | Роль | Права | Зачем |
 |---|---|---|
-| `sys_replication` — outbox-сервис | `LOGIN`, `REPLICATION`; `CONNECT` на БД `outbox` | чтение слота, создание failover-слота и отправка heartbeat; стартовые проверки читают только каталоги |
-| `sys_writer` — пишущая сторона | `CONNECT` на БД `outbox`; `USAGE` на схему `outbox`; `EXECUTE` на `outbox.emit_frame`/`outbox.emit_message` | запись сообщений в WAL; идентификатор выдаёт функция с правами владельца — прав на таблицы и последовательности не нужно |
+| `sys_replication` — outbox-сервис | `LOGIN`, `REPLICATION`; `CONNECT` на БД `outbox`; при включённых страховочных партициях (`05-partition-backup.sql`) — `USAGE` на схему `outbox`, `SELECT` на `outbox.messages_partitioned`/`partition_registry` и `EXECUTE` на 3 `SECURITY DEFINER`-функции обслуживания | чтение слота, создание failover-слота, отправка heartbeat, обслуживание часовых партиций и 24/7 восстановление без прав владельца таблиц |
+| `sys_writer` — пишущая сторона | `CONNECT` на БД `outbox`; `USAGE` на схему `outbox`; `EXECUTE` на `outbox.emit_frame`/`outbox.emit_message`/`outbox.publish_message`; при дублировании в страховочную таблицу — `INSERT` на `outbox.messages_partitioned` | запись сообщений в WAL (формат OBX v1) и опциональная страховочная запись в текущую часовую партицию в той же транзакции |
 | `sys_monitor` — postgres-exporter | `pg_monitor`; `CONNECT` на БД `outbox` | чтение статистики кластера |
 
 ```sql
@@ -73,7 +73,7 @@ CREATE ROLE sys_replication LOGIN
 GRANT CONNECT ON DATABASE outbox TO sys_replication;
 ```
 
-`SELECT` на какие-либо таблицы не требуется: стриминг pgoutput читает сообщения через слот, а не SQL-запросом, heartbeat отправляется встроенной `pg_logical_emit_message` (без грантов). `SUPERUSER` не нужен. PUBLIC ничего не получает: `USAGE` на схему `outbox` у PUBLIC отозван, `EXECUTE` на функциях записи — только у `sys_writer`.
+В базовом WAL-режиме `SELECT` на какие-либо таблицы не требуется: стриминг pgoutput читает сообщения через слот, а не SQL-запросом, heartbeat отправляется встроенной `pg_logical_emit_message` (без грантов). При подключении `05-partition-backup.sql` для `sys_replication` дополнительно выдаются только `SELECT` на страховочные таблицы и `EXECUTE` на три `SECURITY DEFINER`-функции обслуживания (без владения таблицами). `SUPERUSER` не нужен. PUBLIC ничего не получает: `USAGE` на схему `outbox` у PUBLIC отозван, `EXECUTE` на функциях записи — только у `sys_writer`.
 
 ## Kafka
 
@@ -132,6 +132,10 @@ Durable-checkpoint — подтверждённая позиция достав�
 - Без провалов порядок строгий: один батч в полёте, батчи обрабатываются последовательно, внутри батча — по порядку декодирования; порядок записи в партицию Kafka совпадает с порядком в WAL.
 - Внутри одного сбойного батча возможна перестановка: успешное «младшее» сообщение может записаться в партицию раньше провалившегося «старшего». Очередь повторов дренируется первой и по порядку — со следующего батча порядок выравнивается; окно перестановки совпадает с окном at-least-once.
 - Батч из одного сообщения — режим строгой последовательной доставки («отправил → дождался ACK → следующее»): окна перестановки нет вовсе, цена — каждое сообщение платит собственный round-trip, пропускная способность падает на порядки относительно батча (замеры не проводились — «Производительность»).
+
+## Страховочные партиции и авто-восстановление 24/7
+
+Архитектура дублирования в часовые партиции (`outbox.messages_partitioned`, вне publication), физической пломбировки (`ACCESS EXCLUSIVE` на дочернюю партицию + `CHECK (false) NOT VALID`), расширенного checkpoint в `cdc-checkpoints` и 24/7 авто-восстановления без потери данных — в [WAL_AND_PARTITIONS.md](WAL_AND_PARTITIONS.md).
 
 ## Настройки сервиса
 

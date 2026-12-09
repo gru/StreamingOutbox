@@ -30,7 +30,26 @@ public class LoadProfileTests
         p.BatchSize.ShouldBe(100);
         p.RatePerSecond.ShouldBeNull();
         p.RunUntilStopped.ShouldBeTrue();
+        p.WriteBackupTable.ShouldBeFalse();
         errors.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void Resolve_WriteBackupTable_CanBeOverriddenByRequestOrDefaults()
+    {
+        var errors = new List<string>();
+        var fromRequest = LoadProfile.Resolve(
+            Options(),
+            new RunSpec { TotalMessages = 10, WriteBackupTable = true },
+            errors);
+        fromRequest.ShouldNotBeNull();
+        fromRequest.WriteBackupTable.ShouldBeTrue();
+
+        var optionsWithBackup = Options();
+        optionsWithBackup.Defaults.WriteBackupTable = true;
+        var fromDefaults = LoadProfile.Resolve(optionsWithBackup, new RunSpec { TotalMessages = 10 }, errors);
+        fromDefaults.ShouldNotBeNull();
+        fromDefaults.WriteBackupTable.ShouldBeTrue();
     }
 
     [Fact]
