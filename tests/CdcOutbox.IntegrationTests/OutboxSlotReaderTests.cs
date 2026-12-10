@@ -26,7 +26,7 @@ public sealed class OutboxSlotReaderTests(IntegrationFixture fixture)
         await fixture.CreateLogicalSlotAsync(slotName);
         var confirmedBefore = (await fixture.GetSlotsAsync(slotName)).Single().ConfirmedFlushLsn;
 
-        var (_, logger, channel, cts, reading) = StartReader(publicationName, slotName);
+        var (_, logger, _, channel, cts, reading) = StartReader(publicationName, slotName);
         using var __ = cts;
 
         var createdAt = new DateTime(2026, 10, 17, 6, 42, 11, 123, 450, DateTimeKind.Utc);
@@ -83,7 +83,7 @@ public sealed class OutboxSlotReaderTests(IntegrationFixture fixture)
         await fixture.CreateLogicalSlotAsync(slotName);
         var confirmedBefore = (await fixture.GetSlotsAsync(slotName)).Single().ConfirmedFlushLsn;
 
-        var (_, logger, channel, cts, reading) = StartReader(publicationName, slotName);
+        var (_, logger, _, channel, cts, reading) = StartReader(publicationName, slotName);
         using var __ = cts;
 
         await fixture.ExecuteAsync("SELECT pg_logical_emit_message(true, $1, '\\xdeadbeef'::bytea)", IntegrationFixture.NewName());
@@ -109,6 +109,64 @@ public sealed class OutboxSlotReaderTests(IntegrationFixture fixture)
     }
 
     [Fact]
+    public async Task Read_SkipsMalformedFrames_KeepsSessionAndDeliversWellFormed()
+    {
+        var publicationName = IntegrationFixture.NewName();
+        await fixture.CreateEmptyPublicationAsync(publicationName);
+        var slotName = IntegrationFixture.NewName();
+        await fixture.CreateLogicalSlotAsync(slotName);
+
+        var malformedLogger = new RecordingLogger<MalformedMessageHandler>();
+        var (_, logger, registry, channel, cts, reading) = StartReader(publicationName, slotName, malformedLogger);
+        var createdAt = new DateTime(2026, 10, 17, 6, 42, 11, DateTimeKind.Utc);
+
+        // транзакция: валидный кадр + кадр с обрывом во втором сообщении
+        var wellFormed = new[]
+        {
+            IntegrationFixture.CreateMessage(31, "orders.events", [0x03], [0x13], createdAt),
+            IntegrationFixture.CreateMessage(32, "orders.events", [0x04], [0x14], createdAt),
+        };
+        var laterMessages = new[]
+        {
+            IntegrationFixture.CreateMessage(41, "orders.events", [0x01], [0x11], createdAt),
+            IntegrationFixture.CreateMessage(42, "orders.events", [0x02], [0x12], createdAt),
+        };
+        var truncated = WalOutboxFrameCodec.Encode(laterMessages)[..^10];
+        await fixture.EmitFramesInTransactionAsync(Prefix, WalOutboxFrameCodec.Encode(wellFormed), truncated);
+
+        // транзакция только из кадра с чужой сигнатурой
+        await fixture.ExecuteAsync(
+            "SELECT pg_logical_emit_message(true, $1, $2)",
+            Prefix,
+            new byte[] { (byte)'X', (byte)'B', (byte)'Y', 0x01, 0, 0, 0, 1 });
+
+        // следующая валидная транзакция — та же сессия чтения
+        await fixture.EmitOutboxMessagesAsync(
+            Prefix,
+            IntegrationFixture.CreateMessage(33, "billing.events", [0x05], [0x15], createdAt));
+
+        // сообщения битого кадра в канал не попали; транзакция только из битого кадра — маркер позиции
+        var messages = await ReadMessagesAsync(channel, 4, cts.Token);
+        messages.Select(message => message.Id).ShouldBe([31L, 32L, 0L, 33L]);
+        messages[2].IsPositionMarker.ShouldBeTrue();
+        messages[2].IsHeartbeat.ShouldBeFalse();
+        messages[2].TransactionEndLsn.ShouldNotBeNull().ShouldBeGreaterThan(0UL);
+        messages[1].TransactionEndLsn.ShouldNotBeNull();
+        messages[^1].TransactionEndLsn.ShouldNotBeNull();
+
+        reading.IsCompleted.ShouldBeFalse();
+        await cts.CancelAsync();
+        await Wait.SwallowAsync(reading);
+
+        malformedLogger.Entries.Count(entry => entry.Level == LogLevel.Error).ShouldBe(2);
+        malformedLogger.Entries.ShouldAllBe(entry => entry.Message.Contains("Frame"));
+        logger.Entries.ShouldNotContain(entry => entry.Level == LogLevel.Warning);
+        var text = await MetricsExport.ExportAsync(registry);
+        MetricsExport.ReadValue(text, "outbox_skipped_messages_total", slotName, "frame").ShouldBe(2);
+        MetricsExport.ReadValue(text, "outbox_processor_read_messages_current", slotName).ShouldBe(3);
+    }
+
+    [Fact]
     public async Task Read_Heartbeat_ComesAsFlaggedMessageWithCommitLsn()
     {
         var publicationName = IntegrationFixture.NewName();
@@ -117,7 +175,7 @@ public sealed class OutboxSlotReaderTests(IntegrationFixture fixture)
         await fixture.CreateLogicalSlotAsync(slotName);
         var confirmedBefore = (await fixture.GetSlotsAsync(slotName)).Single().ConfirmedFlushLsn;
 
-        var (_, logger, channel, cts, reading) = StartReader(publicationName, slotName);
+        var (_, logger, _, channel, cts, reading) = StartReader(publicationName, slotName);
         using var __ = cts;
 
         await fixture.ExecuteAsync(
@@ -138,15 +196,18 @@ public sealed class OutboxSlotReaderTests(IntegrationFixture fixture)
         logger.Entries.ShouldNotContain(entry => entry.Level == LogLevel.Warning);
     }
 
-    private (OutboxSlotReader Reader, RecordingLogger<OutboxSlotReader> Logger, Channel<OutboxMessage> Channel, CancellationTokenSource Cts, Task Reading) StartReader(
+    private (OutboxSlotReader Reader, RecordingLogger<OutboxSlotReader> Logger, CollectorRegistry Registry, Channel<OutboxMessage> Channel, CancellationTokenSource Cts, Task Reading) StartReader(
         string publicationName,
-        string slotName)
+        string slotName,
+        RecordingLogger<MalformedMessageHandler>? malformedLogger = null)
     {
         var logger = new RecordingLogger<OutboxSlotReader>();
         var processorOptions = Options.Create(new ProcessorOptions { HeartbeatIntervalSeconds = 3600 });
         var storageOptions = fixture.BuildOptions<OutboxStorageOptions>(
             OutboxStorageOptions.ConfigurationSection,
             (OutboxStorageOptions.ConfigurationSection + ":WalMessagePrefix", $" {Prefix} "));
+        var registry = new CollectorRegistry();
+        var metrics = new OutboxMetrics(registry, slotName);
         var reader = new OutboxSlotReader(
             fixture.BuildOptions<PostgresOptions>(PostgresOptions.ConfigurationSection),
             fixture.BuildOptions<ReplicationOptions>(
@@ -162,13 +223,14 @@ public sealed class OutboxSlotReaderTests(IntegrationFixture fixture)
                 fixture.BuildOptions<PostgresOptions>(PostgresOptions.ConfigurationSection)),
             new ReplicationProgress(),
             TimeProvider.System,
-            new OutboxMetrics(new CollectorRegistry(), slotName),
+            metrics,
+            fixture.CreateMalformedMessageHandler(metrics, malformedLogger),
             logger);
 
         var channel = Channel.CreateBounded<OutboxMessage>(new BoundedChannelOptions(16) { SingleWriter = true });
         var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var reading = reader.ReadAsync(channel.Writer, cts.Token);
-        return (reader, logger, channel, cts, reading);
+        return (reader, logger, registry, channel, cts, reading);
     }
 
     private static async Task<List<OutboxMessage>> ReadMessagesAsync(

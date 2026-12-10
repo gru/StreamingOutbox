@@ -24,8 +24,12 @@ public sealed class OutboxPublisher(
     OutboxMetrics metrics,
     ReplicationProgress progress,
     CheckpointStore checkpointStore,
+    MalformedMessageHandler malformed,
     ILogger<OutboxPublisher> logger)
 {
+    private const string WalSource = "из WAL";
+    private const string PartitionSource = "из страховочной партиции";
+
     private readonly int _batchSize = processorOptions.Value.BatchSize;
     private readonly TimeSpan _retryDelay = TimeSpan.FromSeconds(processorOptions.Value.RetryDelaySeconds);
     private readonly TimeSpan _maxRetryDelay = TimeSpan.FromSeconds(processorOptions.Value.MaxRetryDelaySeconds);
@@ -96,39 +100,30 @@ public sealed class OutboxPublisher(
     }
 
     /// <summary>
-    /// Опубликовать пачку сообщений, дочитанных из страховочных часовых партиций при 24/7 авто-восстановлении,
-    /// одной атомарной транзакцией Kafka (acks=all).
+    /// Опубликовать пачку сообщений, дочитанных из страховочных партиций при авто-восстановлении;
+    /// сообщения с некорректными заголовками пропускаются.
     /// </summary>
-    /// <param name="messages">Сообщения, вычитанные из снапшота партиций.</param>
+    /// <param name="messages">Сообщения, прочитанные из страховочных партиций.</param>
     /// <param name="cancellationToken">Токен остановки.</param>
-    /// <returns>Задача публикации пачки восстановления.</returns>
-    public async Task PublishRecoveryBatchAsync(
+    /// <returns>Число опубликованных сообщений.</returns>
+    public async Task<int> PublishRecoveryBatchAsync(
         IReadOnlyList<OutboxMessage> messages,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(messages);
-        if (messages.Count == 0)
+
+        var batch = new List<PendingMessage>(messages.Count);
+        foreach (var message in messages)
         {
-            return;
+            if (TryParseHeaders(message, PartitionSource, out var headers))
+            {
+                batch.Add(new PendingMessage(message) { Headers = headers });
+            }
         }
 
-        var parsedHeaders = new Headers[messages.Count];
-        var batch = new List<PendingMessage>(messages.Count);
-        for (var i = 0; i < messages.Count; i++)
+        if (batch.Count == 0)
         {
-            try
-            {
-                parsedHeaders[i] = ParseHeaders(messages[i].Headers);
-            }
-            catch (FormatException exception)
-            {
-                throw new StartupCheckException(
-                    $"Заголовки сообщения {messages[i].Id} из страховочной таблицы не разбираются: '{messages[i].Headers}' — " +
-                    "авто-восстановление остановлено во избежание бесконечного цикла дубликатов.",
-                    exception);
-            }
-
-            batch.Add(new PendingMessage(messages[i]));
+            return 0;
         }
 
         try
@@ -147,14 +142,13 @@ public sealed class OutboxPublisher(
         var ages = new double[batch.Count];
         try
         {
-            for (var i = 0; i < batch.Count; i++)
+            foreach (var pending in batch)
             {
-                var pending = batch[i];
                 var kafkaMessage = new Message<byte[], byte[]>
                 {
                     Key = pending.Message.Key,
                     Value = pending.Message.Body,
-                    Headers = parsedHeaders[i],
+                    Headers = pending.Headers,
                     Timestamp = new Timestamp(pending.Message.CreatedAt, TimestampType.CreateTime),
                 };
                 pending.StartedTicks = Stopwatch.GetTimestamp();
@@ -215,6 +209,8 @@ public sealed class OutboxPublisher(
             metrics.ObservePublishLatency(latencies[i]);
             metrics.ObserveMessageAge(ages[i]);
         }
+
+        return batch.Count;
     }
 
     /// <summary>
@@ -276,7 +272,7 @@ public sealed class OutboxPublisher(
         return true;
     }
 
-    private async Task<bool?> WaitToReadAsync(
+    private static async Task<bool?> WaitToReadAsync(
         ChannelReader<OutboxMessage> input,
         TimeSpan? budget,
         CancellationToken cancellationToken)
@@ -307,10 +303,12 @@ public sealed class OutboxPublisher(
         Queue<OutboxMessage> retry,
         CancellationToken cancellationToken)
     {
-        if (batch.All(pending => pending.Message.IsHeartbeat) && !CheckpointDue())
+        PrepareHeaders(batch);
+
+        if (batch.All(pending => pending.Message.CarriesPositionOnly) && !CheckpointDue())
         {
             // публиковать и фиксировать нечего: позицию запишет checkpoint-транзакция простоя по каденсу
-            DeliverHeartbeats(batch);
+            DeliverPositionCarriers(batch);
             return;
         }
 
@@ -324,7 +322,7 @@ public sealed class OutboxPublisher(
         {
             foreach (var pending in batch)
             {
-                if (!pending.Message.IsHeartbeat)
+                if (!pending.Message.CarriesPositionOnly)
                 {
                     ProduceMessage(pending, cancellationToken);
                 }
@@ -332,14 +330,17 @@ public sealed class OutboxPublisher(
 
             foreach (var pending in batch)
             {
-                if (pending.Message.IsHeartbeat)
+                if (pending.Message.CarriesPositionOnly)
                 {
-                    // heartbeat доставлен без публикации: позиция — если всё старшее в батче доставлено
-                    if (allDelivered && pending.Message.TransactionEndLsn is { } heartbeatLsn
-                        && (deliveredLsn is null || heartbeatLsn > deliveredLsn))
+                    // без публикации: позиция — если всё старшее в батче доставлено
+                    if (allDelivered && pending.Message.TransactionEndLsn is { } positionLsn
+                        && (deliveredLsn is null || positionLsn > deliveredLsn))
                     {
-                        deliveredLsn = heartbeatLsn;
-                        deliveredHeartbeats++;
+                        deliveredLsn = positionLsn;
+                        if (pending.Message.IsHeartbeat)
+                        {
+                            deliveredHeartbeats++;
+                        }
                     }
 
                     continue;
@@ -395,9 +396,7 @@ public sealed class OutboxPublisher(
             if (allDelivered && deliveredLsn is { } watermark
                 && CheckpointDue() && watermark > progress.CheckpointedPosition)
             {
-                await checkpointStore.ProduceInTransactionAsync(
-                    new CheckpointState(watermark, progress.SystemIdentifier, progress.Timeline),
-                    cancellationToken);
+                await checkpointStore.ProduceInTransactionAsync(CreateCheckpointState(watermark), cancellationToken);
                 checkpointPlanned = true;
             }
 
@@ -465,17 +464,20 @@ public sealed class OutboxPublisher(
         _lastCheckpointAt is not { } last || timeProvider.GetUtcNow() - last >= _checkpointInterval;
 
     /// <summary>
-    /// Доставить heartbeat'ы батча без транзакции Kafka.
+    /// Отметить доставленными сообщения батча, несущие только позицию (heartbeat и маркеры).
     /// </summary>
-    private void DeliverHeartbeats(List<PendingMessage> batch)
+    private void DeliverPositionCarriers(List<PendingMessage> batch)
     {
         ulong? delivered = null;
         foreach (var pending in batch)
         {
-            if (pending.Message.TransactionEndLsn is { } heartbeatLsn)
+            if (pending.Message.TransactionEndLsn is { } positionLsn)
             {
-                delivered = Math.Max(delivered ?? 0UL, heartbeatLsn);
-                metrics.RegisterHeartbeat();
+                delivered = Math.Max(delivered ?? 0UL, positionLsn);
+                if (pending.Message.IsHeartbeat)
+                {
+                    metrics.RegisterHeartbeat();
+                }
             }
         }
 
@@ -486,12 +488,26 @@ public sealed class OutboxPublisher(
     }
 
     /// <summary>
+    /// Состояние checkpoint для позиции по идентичности кластера текущего срока лидерства.
+    /// </summary>
+    private CheckpointState CreateCheckpointState(ulong lsn)
+    {
+        if (progress.Identity is not { } identity)
+        {
+            throw new InvalidOperationException(
+                "Идентификатор кластера PostgreSQL срока лидерства не установлен — checkpoint без system_identifier и timeline невозможен.");
+        }
+
+        return new CheckpointState(lsn, identity.SystemIdentifier, identity.Timeline);
+    }
+
+    /// <summary>
     /// Сохранить несохранённый прогресс при простое потока.
     /// </summary>
     private async Task SaveIdleCheckpointAsync(RetryBackoff checkpointBackoff, CancellationToken cancellationToken)
     {
         var target = progress.DeliveredPosition;
-        var state = new CheckpointState(target, progress.SystemIdentifier, progress.Timeline);
+        var state = CreateCheckpointState(target);
         try
         {
             await checkpointStore.SaveTransactionAsync(state, cancellationToken);
@@ -544,10 +560,9 @@ public sealed class OutboxPublisher(
         }
 
         var target = progress.DeliveredPosition;
-        var state = new CheckpointState(target, progress.SystemIdentifier, progress.Timeline);
         try
         {
-            await checkpointStore.SaveTransactionAsync(state, CancellationToken.None);
+            await checkpointStore.SaveTransactionAsync(CreateCheckpointState(target), CancellationToken.None);
             progress.MarkCheckpointed(target, timeProvider.GetUtcNow().UtcDateTime);
             metrics.RegisterCheckpointSaved();
         }
@@ -588,7 +603,7 @@ public sealed class OutboxPublisher(
             {
                 Key = pending.Message.Key,
                 Value = pending.Message.Body,
-                Headers = ParseHeaders(pending.Message.Headers),
+                Headers = pending.Headers,
                 Timestamp = new Timestamp(pending.Message.CreatedAt, TimestampType.CreateTime),
             };
             pending.StartedTicks = Stopwatch.GetTimestamp();
@@ -605,15 +620,6 @@ public sealed class OutboxPublisher(
             metrics.AdjustPendingEvents(-1);
             throw;
         }
-        catch (FormatException exception)
-        {
-            metrics.RegisterError();
-            logger.LogError(
-                exception,
-                "Заголовки сообщения {MessageId} не разбираются: '{Headers}' — сообщение задержано, публикация остановлена на нём.",
-                pending.Message.Id,
-                pending.Message.Headers);
-        }
         catch (Exception exception)
         {
             metrics.AdjustPendingEvents(-1);
@@ -624,6 +630,56 @@ public sealed class OutboxPublisher(
                 pending.Message.Id,
                 pending.Message.Topic,
                 _retryDelay.TotalSeconds);
+        }
+    }
+
+    /// <summary>
+    /// Разобрать заголовки сообщений батча; сообщения с ошибкой формата пропускаются.
+    /// </summary>
+    private void PrepareHeaders(List<PendingMessage> batch)
+    {
+        for (var i = batch.Count - 1; i >= 0; i--)
+        {
+            var pending = batch[i];
+            if (pending.Message.CarriesPositionOnly || pending.Headers is not null)
+            {
+                continue;
+            }
+
+            if (TryParseHeaders(pending.Message, WalSource, out var headers))
+            {
+                pending.Headers = headers;
+                continue;
+            }
+
+            // сообщение несло LSN своей транзакции: позицию двигает маркер
+            if (pending.Message.TransactionEndLsn is not null)
+            {
+                pending.Message.IsPositionMarker = true;
+            }
+            else
+            {
+                batch.RemoveAt(i);
+            }
+        }
+    }
+
+    private bool TryParseHeaders(OutboxMessage message, string source, out Headers? headers)
+    {
+        try
+        {
+            headers = ParseHeaders(message.Headers);
+            return true;
+        }
+        catch (FormatException exception)
+        {
+            var position = message.TransactionEndLsn is { } lsn ? $", LSN {LsnText.Format(lsn)}" : string.Empty;
+            malformed.Skip(
+                MalformedMessageKind.Headers,
+                exception,
+                $"заголовки сообщения {message.Id} {source} (topic {message.Topic}{position}): '{message.Headers}'");
+            headers = null;
+            return false;
         }
     }
 
@@ -679,6 +735,8 @@ public sealed class OutboxPublisher(
     private sealed class PendingMessage(OutboxMessage message)
     {
         public OutboxMessage Message { get; } = message;
+
+        public Headers? Headers { get; set; }
 
         public Task<DeliveryResult<byte[], byte[]>>? Delivery { get; set; }
 

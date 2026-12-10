@@ -18,11 +18,4 @@ public interface IOutboxSlotCatalog
     /// <param name="cancellationToken">Токен остановки.</param>
     /// <returns>true, если сервер в recovery (pg_is_in_recovery() = true).</returns>
     Task<bool> IsInRecoveryAsync(CancellationToken cancellationToken);
-
-    /// <summary>
-    /// Возвращает уникальный идентификатор кластера PostgreSQL (pg_control_system().system_identifier).
-    /// </summary>
-    /// <param name="cancellationToken">Токен остановки.</param>
-    /// <returns>Идентификатор кластера.</returns>
-    Task<long> GetSystemIdentifierAsync(CancellationToken cancellationToken);
 }

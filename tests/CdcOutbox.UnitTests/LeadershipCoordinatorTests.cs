@@ -341,7 +341,13 @@ public sealed class LeadershipCoordinatorTests
                 Producers.Add(producer);
                 return producer;
             });
-            services.AddScoped<ReplicationProgress>();
+            // идентичность кластера срока — как после стартовых проверок
+            services.AddScoped(_ =>
+            {
+                var progress = new ReplicationProgress();
+                progress.SetIdentity(new ClusterIdentity(741852963L, 1));
+                return progress;
+            });
             services.AddScoped(sp => new CheckpointStore(
                 sp.GetRequiredService<IProducer<byte[], byte[]>>(),
                 Options.Create(new KafkaOptions()),
@@ -356,6 +362,7 @@ public sealed class LeadershipCoordinatorTests
                 Metrics,
                 sp.GetRequiredService<ReplicationProgress>(),
                 sp.GetRequiredService<CheckpointStore>(),
+                new MalformedMessageHandler(Metrics, NullLogger<MalformedMessageHandler>.Instance),
                 NullLogger<OutboxPublisher>.Instance));
             services.AddScoped(sp => new OutboxPartitionMaintenanceWorker(
                 registryClient,
@@ -444,8 +451,6 @@ public sealed class LeadershipCoordinatorTests
             Task.FromResult<SlotCatalogEntry?>(new SlotCatalogEntry("pgoutput", true, "reserved"));
 
         public Task<bool> IsInRecoveryAsync(CancellationToken cancellationToken) => Task.FromResult(false);
-
-        public Task<long> GetSystemIdentifierAsync(CancellationToken cancellationToken) => Task.FromResult(1001L);
     }
 
     private sealed class NoOpPartitionRegistryClient : IPartitionRegistryClient

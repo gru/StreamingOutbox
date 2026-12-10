@@ -64,6 +64,7 @@ public static class CdcOutboxServiceCollectionExtensions
         services.AddSingleton<IPartitionRegistryClient, PartitionRegistryClient>();
         services.AddSingleton<PublicationVerifier>();
         services.AddSingleton<CheckpointTopicVerifier>();
+        services.AddSingleton<MalformedMessageHandler>();
         services.AddScoped<CheckpointStore>();
         services.AddSingleton(TimeProvider.System);
         services.AddScoped<ReplicationProgress>();

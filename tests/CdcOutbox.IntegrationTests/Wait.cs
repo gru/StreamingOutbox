@@ -68,7 +68,7 @@ internal static class Wait
         var deadline = DateTime.UtcNow + (timeout ?? TimeSpan.FromSeconds(30));
         while (DateTime.UtcNow < deadline)
         {
-            var checkpoint = store.ReadLatest(CancellationToken.None);
+            var checkpoint = store.ReadLatest(CancellationToken.None)?.Lsn;
             if (checkpoint is { } value && (greaterThan is null || value > greaterThan))
             {
                 return value;

@@ -13,6 +13,8 @@ namespace CdcOutbox.UnitTests;
 
 public sealed class WalOutboxFrameCodecTests
 {
+    private const int HeaderBytes = 8;
+
     [Fact]
     public void EncodeDecode_SingleMessageWithAllFields_RoundTripsExactHeaderAndPayload()
     {
@@ -198,6 +200,37 @@ public sealed class WalOutboxFrameCodecTests
     }
 
     [Fact]
+    public void Decode_DefectInLaterMessage_LeavesDestinationUnchanged()
+    {
+        var messageBytes = WalOutboxFrameCodec.Encode([CreateSampleMessage()]).Length - HeaderBytes;
+        var frame = WalOutboxFrameCodec.Encode(
+            [CreateSampleMessage(1), CreateSampleMessage(2), CreateSampleMessage(3)]);
+
+        // обрыв внутри третьего сообщения: два предыдущих уже декодированы
+        var truncated = frame[..(frame.Length - messageBytes - 5)];
+
+        var destination = new List<OutboxMessage>();
+        Should.Throw<FormatException>(() => WalOutboxFrameCodec.Decode(truncated, destination));
+        destination.ShouldBeEmpty();
+
+        var preFilled = new List<OutboxMessage> { CreateSampleMessage(99) };
+        Should.Throw<FormatException>(() => WalOutboxFrameCodec.Decode(truncated, preFilled));
+        preFilled.ShouldHaveSingleItem().Id.ShouldBe(99);
+    }
+
+    [Fact]
+    public void Decode_TrailingBytesAfterDecodedMessages_RollsBackDestination()
+    {
+        var frame = WalOutboxFrameCodec.Encode([CreateSampleMessage(1), CreateSampleMessage(2)])
+            .Concat(new byte[] { 0xFF })
+            .ToArray();
+
+        var destination = new List<OutboxMessage>();
+        Should.Throw<FormatException>(() => WalOutboxFrameCodec.Decode(frame, destination));
+        destination.ShouldBeEmpty();
+    }
+
+    [Fact]
     public void Decode_AllocatesOnlyMessageAndPayloadPerMessage()
     {
         const int messageCount = 100;
@@ -240,10 +273,10 @@ public sealed class WalOutboxFrameCodecTests
         error.Failures.ShouldContain(failure => failure.Contains("WalMessagePrefix"));
     }
 
-    private static OutboxMessage CreateSampleMessage() =>
+    private static OutboxMessage CreateSampleMessage(long id = 10) =>
         new()
         {
-            Id = 10,
+            Id = id,
             Topic = "orders.events",
             Key = Encoding.UTF8.GetBytes("k"),
             Body = Encoding.UTF8.GetBytes("body"),

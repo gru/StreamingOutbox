@@ -49,8 +49,7 @@ public sealed class OutboxStartupChecks(
             await using var session = await slotProvisioner.OpenPinnedPrimarySessionAsync(
                 acquireRecoveryLock: true,
                 cancellationToken);
-            progress.SetSystemIdentifier(session.SystemIdentifier);
-            progress.SetTimeline(session.Timeline);
+            progress.SetIdentity(new ClusterIdentity(session.SystemIdentifier, session.Timeline));
 
             var recovered = await ReconcilePartitionModeAsync(session, cancellationToken);
             if (!recovered)
@@ -62,8 +61,7 @@ public sealed class OutboxStartupChecks(
         }
 
         var (currentSystemIdentifier, currentTimeline) = await slotProvisioner.GetPrimaryIdentityAsync(cancellationToken);
-        progress.SetSystemIdentifier(currentSystemIdentifier);
-        progress.SetTimeline(currentTimeline);
+        progress.SetIdentity(new ClusterIdentity(currentSystemIdentifier, currentTimeline));
 
         await ReconcileWalOnlyModeAsync(currentSystemIdentifier, currentTimeline, cancellationToken);
         await slotProvisioner.EnsureAsync(cancellationToken);
@@ -88,43 +86,41 @@ public sealed class OutboxStartupChecks(
         if (slot is { IsInvalidated: true })
         {
             return $"Слот инвалидирован сервером (wal_status={slot.WalStatus ?? "<пусто>"}, " +
-                   $"invalidation_reason={slot.InvalidationReason ?? "<пусто>"}).";
+                   $"invalidation_reason={slot.InvalidationReason ?? "<пусто>"})";
         }
 
         if (savedState is null)
         {
             return slot is null
-                ? "Отсутствуют слот и сохранённый checkpoint в Kafka — первичное создание слота и сверка страховочных партиций."
-                : "Отсутствует сохранённый checkpoint в Kafka при наличии слота — сверка страховочных партиций и фиксация стартового checkpoint.";
+                ? "Отсутствуют слот и сохранённый checkpoint в Kafka — первичное создание слота и сверка страховочных партиций"
+                : "Отсутствует сохранённый checkpoint в Kafka при наличии слота — сверка страховочных партиций и фиксация стартового checkpoint";
         }
 
-        if (savedState.SystemIdentifier is { } savedSystemIdentifier &&
-            savedSystemIdentifier != currentSystemIdentifier)
+        if (savedState.SystemIdentifier != currentSystemIdentifier)
         {
             return $"Изменился system_identifier кластера PostgreSQL " +
-                   $"(checkpoint={savedSystemIdentifier}, primary={currentSystemIdentifier}).";
+                   $"(checkpoint={savedState.SystemIdentifier}, primary={currentSystemIdentifier})";
         }
 
-        if (savedState.Timeline is { } savedTimeline &&
-            savedTimeline != currentTimeline)
+        if (savedState.Timeline != currentTimeline)
         {
             return $"Изменился WAL timeline primary PostgreSQL " +
-                   $"(checkpoint={savedTimeline}, primary={currentTimeline}).";
+                   $"(checkpoint={savedState.Timeline}, primary={currentTimeline})";
         }
 
         if (slot is null)
         {
-            return $"Слот отсутствует на primary при наличии подтверждённого checkpoint {LsnText.Format(savedState.Lsn)}.";
+            return $"Слот отсутствует на primary при наличии подтверждённого checkpoint {LsnText.Format(savedState.Lsn)}";
         }
 
         if (confirmedFlushDiffBytes is null)
         {
-            return $"У слота пустой confirmed_flush_lsn при наличии подтверждённого checkpoint {LsnText.Format(savedState.Lsn)}.";
+            return $"У слота пустой confirmed_flush_lsn при наличии подтверждённого checkpoint {LsnText.Format(savedState.Lsn)}";
         }
 
         if (confirmedFlushDiffBytes > 0)
         {
-            return $"Checkpoint {LsnText.Format(savedState.Lsn)} позади confirmed_flush слота на {confirmedFlushDiffBytes} байт.";
+            return $"Checkpoint {LsnText.Format(savedState.Lsn)} позади confirmed_flush слота на {confirmedFlushDiffBytes} байт";
         }
 
         return null;
@@ -161,7 +157,7 @@ public sealed class OutboxStartupChecks(
     {
         var currentSystemIdentifier = session.SystemIdentifier;
         var currentTimeline = session.Timeline;
-        var savedState = checkpointStore.ReadLatestState(cancellationToken);
+        var savedState = checkpointStore.ReadLatest(cancellationToken);
         var slot = await session.FindSlotAsync(cancellationToken);
         if (slot is not null)
         {
@@ -172,11 +168,7 @@ public sealed class OutboxStartupChecks(
             }
         }
 
-        var canCompareLsn = savedState is not null
-            && slot is not null
-            && !slot.IsInvalidated
-            && (savedState.SystemIdentifier is null || savedState.SystemIdentifier == currentSystemIdentifier)
-            && (savedState.Timeline is null || savedState.Timeline == currentTimeline);
+        var canCompareLsn = savedState is not null && slot is not null && !slot.IsInvalidated;
 
         long? diff = canCompareLsn
             ? await session.GetConfirmedFlushDiffAsync(savedState!.Lsn, cancellationToken)
@@ -199,11 +191,10 @@ public sealed class OutboxStartupChecks(
 
         if (savedState is { } healthySaved)
         {
-            // Стартовую позицию отдаём в обслуживание партиций только при точном совпадении кластера, timeline и позиции слота:
-            // при diff < 0 (нестрогий failover/PITR) или legacy-checkpoint дожидаемся первого живого checkpoint/heartbeat.
-            if (healthySaved.SystemIdentifier == currentSystemIdentifier &&
-                healthySaved.Timeline == currentTimeline &&
-                diff == 0)
+            // Стартовую позицию отдаём в обслуживание партиций только при точном совпадении позиции слота
+            // (кластер и timeline совпадают — иначе выше запущено восстановление):
+            // при diff < 0 (нестрогий failover/PITR) дожидаемся первого живого checkpoint/heartbeat.
+            if (diff == 0)
             {
                 progress.SetInitialCheckpointedPosition(healthySaved.Lsn);
             }
@@ -219,7 +210,7 @@ public sealed class OutboxStartupChecks(
         int currentTimeline,
         CancellationToken cancellationToken)
     {
-        var savedState = checkpointStore.ReadLatestState(cancellationToken);
+        var savedState = checkpointStore.ReadLatest(cancellationToken);
         var slot = await slotProvisioner.FindSlotAsync(cancellationToken);
         if (slot is not null)
         {
@@ -241,8 +232,7 @@ public sealed class OutboxStartupChecks(
             return;
         }
 
-        if ((saved.SystemIdentifier is { } savedSysId && savedSysId != currentSystemIdentifier) ||
-            (saved.Timeline is { } savedTl && savedTl != currentTimeline))
+        if (saved.SystemIdentifier != currentSystemIdentifier || saved.Timeline != currentTimeline)
         {
             // По контракту WAL-only режима (AGENTS.md «Порядок обновления PostgreSQL») после pg_upgrade
             // или смены timeline перенесённый слот согласуется с checkpoint штатно с предупреждением, без терминальной ошибки.

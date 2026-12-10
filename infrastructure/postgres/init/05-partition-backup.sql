@@ -34,9 +34,6 @@ CREATE TABLE IF NOT EXISTS outbox.partition_registry
     sealed_at       timestamptz NULL
 );
 
-ALTER TABLE outbox.partition_registry
-    ADD COLUMN IF NOT EXISTS sealed_timeline integer NULL;
-
 -- ---------- 3. SECURITY DEFINER-функции обслуживания партиций ----------
 
 CREATE OR REPLACE FUNCTION outbox.ensure_partitions(p_precreate_hours integer DEFAULT 48)
@@ -172,8 +169,6 @@ BEGIN
     RETURN v_sealed;
 END;
 $$;
-
-DROP FUNCTION IF EXISTS outbox.drop_delivered_partitions(pg_lsn, bigint, integer);
 
 CREATE OR REPLACE FUNCTION outbox.drop_delivered_partitions(
     p_checkpoint_lsn             pg_lsn,

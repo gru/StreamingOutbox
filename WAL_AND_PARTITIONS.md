@@ -10,7 +10,7 @@
 2. **Рядом, в той же транзакции, бизнес-сервис кладёт копию сообщения в часовую партицию `outbox.messages_partitioned` (с `clock_timestamp()`):** это «чёрный ящик» на случай аварии (переполнение `max_slot_wal_keep_size` → инвалидация слота, ручное удаление слота, failover до синхронизации слота или переключение на другой кластер PostgreSQL с новым `system_identifier`).
 3. **Точные математические границы без эвристик по часам и без guard-таблиц:**
    - закрытая часовая партиция физически пломбируется (`LOCK TABLE <child> IN ACCESS EXCLUSIVE MODE` + `CHECK (false) NOT VALID`), после чего фиксируется её `sealed_lsn = pg_current_wal_insert_lsn()`;
-   - heartbeat продвигает `cdc-checkpoints` (`Lsn` + `SystemIdentifier`) даже в простое, поэтому запечатанные партиции удаляются через `DROP TABLE` (`lock_timeout = 50ms`, без `DELETE` и `VACUUM`) с атомарной проверкой `system_identifier` внутри SQL-функции;
+   - heartbeat продвигает `cdc-checkpoints` (`Lsn` + `SystemIdentifier` + `Timeline`) даже в простое, поэтому запечатанные партиции удаляются через `DROP TABLE` (`lock_timeout = 50ms`, без `DELETE` и `VACUUM`) с атомарной проверкой `system_identifier` внутри SQL-функции;
    - при потере/инвалидации слота активный лидер автоматически пересоздаёт `failover = true` слот (`LSN_A`), вычисляет точную нижнюю границу партиций по `outbox.partition_registry` (`WHERE sealed_lsn IS NULL OR sealed_lsn > checkpoint.Lsn`), дочитывает события keyset-пачками внутри `REPEATABLE READ READ ONLY` снапшота (`LSN_B >= LSN_A`), фиксирует новый `cdc-checkpoints` (`LSN_A`) и возвращается в штатный WAL-стрим.
 
 ### Что такое кадр `OBX` v1
@@ -58,7 +58,7 @@ PeriodicTimer (15 мин): ensure / drop / seal"]
         EVENTS["Топики событий
 outbox.events и др."]
         CKPT["Топик cdc-checkpoints (compact)
-Lsn + SystemIdentifier"]
+Lsn + SystemIdentifier + Timeline"]
     end
 
     TX --> EMIT
@@ -84,7 +84,7 @@ Lsn + SystemIdentifier"]
 | **1. Приложение (`sys_writer`)** | В той же транзакции, где меняет бизнес-данные, отправляет событие в быстрый WAL-канал и кладёт резервную копию в таблицу текущего часа. | `outbox.publish_message(..., p_write_to_table => true)` или батч `INSERT ... ON CONFLICT DO NOTHING` + `outbox.emit_frame($1, $2)`; прав на sequence не нужно. |
 | **2. PostgreSQL 17 (`WAL` и `PARTS`)** | WAL отвечает за быструю доставку в реальном времени; часовые партиции лежат рядом как «страховка» и не участвуют в репликации таблиц. | Пустая publication `outbox_wal_publication`; слот с `failover = true`; 3 `SECURITY DEFINER`-функции в `05-partition-backup.sql` (роли `sys_replication` не нужны права владельца). |
 | **3. Активный лидер (`CdcOutbox`)** | В штатном режиме читает только WAL, каждые 15 минут обслуживает партиции (без пула соединений), а при аварии слота сам чинит его и дочитывает пропущенное из таблицы. | Единый opt-in флаг `CdcOutbox:Partitions:Enabled` (по умолчанию `false` в коде, `true` в `docker-compose.yml`); `PeriodicTimer`; `OutboxHeartbeatEmitter` двигает LSN в простое. |
-| **4. Kafka (`cdc-checkpoints`)** | Хранит позицию WAL и паспорт кластера БД (`SystemIdentifier`) — этого хватает, чтобы обойтись без guard-таблиц в PostgreSQL. | `CheckpointState(Lsn, SystemIdentifier)` пишется в одной Kafka-транзакции с батчем событий; полная обратная совместимость со старым JSON. |
+| **4. Kafka (`cdc-checkpoints`)** | Хранит позицию WAL и паспорт кластера БД (`SystemIdentifier`, `Timeline`) — этого хватает, чтобы обойтись без guard-таблиц в PostgreSQL. | `CheckpointState(Lsn, SystemIdentifier, Timeline)` пишется в одной Kafka-транзакции с батчем событий; все поля записи обязательны. |
 
 ---
 
@@ -152,6 +152,8 @@ DROP TABLE outbox.messages_YYYYMMDD_HH"]
   4. Есть сохранённый checkpoint, но слот отсутствует на primary.
   5. Есть сохранённый checkpoint, но у слота пустой `confirmed_flush_lsn` или `confirmed_flush_lsn > checkpoint.Lsn`.
 
+**Обновление PostgreSQL (pg_upgrade, dump/restore).** Оба пути приводят в кластер, созданный заново `initdb`, — с другим `system_identifier`, поэтому старт после обновления попадает в условие 3: слот пересоздаётся (перенесённый pg_upgrade — тоже), а нижняя граница по реестру не вычисляется (она имеет смысл только при совпадении `system_identifier` и timeline) — перечитываются **все** оставшиеся строки `messages_partitioned`. Уже доставленные до обновления строки уходят повторно (дубликаты допустимы), недоставленные — доставляются: потери нет, пока их страховочные строки не удалены обслуживанием партиций. Предусловия pg_upgrade и порядок шагов — AGENTS.md «Порядок обновления PostgreSQL»; репетиция — интеграционные тесты `DumpRestore_PartitionMode_…`, `PgUpgrade_MigratedSlot_…`, `PgUpgrade_UndeliveredBacklog_…`.
+
 ### Шаги восстановления (`PartitionRecoveryService`)
 
 ```mermaid
@@ -172,7 +174,7 @@ WHERE sealed_lsn IS NULL OR sealed_timeline <> tl OR sealed_lsn > checkpoint.Lsn
 WHERE created_at >= $1 AND (created_at, id) > ($1, $2)
 Курсор БД закрывается до коммита каждой пачки в Kafka"]
     R6["6. Каждую пачку отправить в Kafka (acks=all)
-BeginTransaction под fencing-хендлером; битые/null headers -> StartupCheckException"]
+BeginTransaction под fencing-хендлером; битые headers -> пропуск (ERROR + outbox_skipped_messages_total)"]
     R7["7. На закреплённом соединении проверить primary, !IsInvalidated и confirmed_flush <= LSN_A,
 записать CheckpointState(LSN_A, systemId, timeline) в cdc-checkpoints"]
     R8["8. Освободить advisory lock и перейти на штатный WAL-стрим с LSN_A
@@ -192,7 +194,7 @@ BeginTransaction под fencing-хендлером; битые/null headers -> S
 
 - **Нет эвристики по часам:** нижняя граница читается строго по `outbox.partition_registry` (`sealed_lsn IS NULL OR sealed_lsn > checkpoint.Lsn`). Даже транзакция длительностью 20 минут, записанная с более ранним `created_at` внутри незапечатанной (или запечатанной после `checkpoint.Lsn`) партиции, гарантированно попадёт в выборку.
 - **Нет дыры между таблицей и WAL:** снапшот `REPEATABLE READ` (`LSN_B`) открывается строго **после** создания нового слота (`LSN_A`). Любая транзакция, закоммитившаяся до `LSN_A`, видна в снапшоте; любая транзакция после `LSN_A` придёт из нового WAL-слота.
-- **Нет 30-секундного таймаута курсора и бесконечных дублей:** keyset-пагинация закрывает `NpgsqlDataReader` перед коммитом каждой пачки в Kafka (оставаясь внутри одного `REPEATABLE READ` снапшота), а битые `headers` выявляются до `BeginTransaction` с терминальным `StartupCheckException`.
+- **Нет 30-секундного таймаута курсора и бесконечных дублей:** keyset-пагинация закрывает `NpgsqlDataReader` перед коммитом каждой пачки в Kafka (оставаясь внутри одного `REPEATABLE READ` снапшота), а сообщения с некорректными `headers` пропускаются до `BeginTransaction` (ERROR-лог и `outbox_skipped_messages_total{reason="headers"}`), не прерывая восстановления.
 - **Безопасность при падении прямо посреди восстановления (включая PITR с `C > A` и пустой `cdc-checkpoints`):**
   - перед операциями со слотом всегда фиксируется маркер `0/1` в `cdc-checkpoints` (предыдущий checkpoint `previousState` хранится в памяти только для вычисления нижней границы `min(hour_start)`) — если под упадёт посреди дочитки, следующий лидер увидит `confirmed_flush (LSN_A) > 0/1` и гарантированно доведёт восстановление до конца, даже если после PITR старый checkpoint `C` был выше `LSN_A`;
   - `OutboxPartitionMaintenanceWorker` запускается **только после** успешного `OutboxStartupChecks`, поэтому во время восстановления ни одна партиция не может быть удалена.

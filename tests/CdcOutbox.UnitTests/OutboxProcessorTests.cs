@@ -281,6 +281,7 @@ public sealed class OutboxProcessorTests
                     Options.Create(new ReplicationOptions { SlotName = "outbox_unit_slot" }),
                     TimeProvider.System,
                     NullLogger<CheckpointStore>.Instance),
+                new MalformedMessageHandler(metrics, NullLogger<MalformedMessageHandler>.Instance),
                 NullLogger<OutboxPublisher>.Instance),
             effectiveCatalog,
             maintenanceWorker,
@@ -335,14 +336,11 @@ public sealed class OutboxProcessorTests
         }
     }
 
-    private sealed class FakeSlotCatalog(bool inRecovery, SlotCatalogEntry? slot, long systemIdentifier = 1001L)
-        : IOutboxSlotCatalog
+    private sealed class FakeSlotCatalog(bool inRecovery, SlotCatalogEntry? slot) : IOutboxSlotCatalog
     {
         public Task<SlotCatalogEntry?> FindSlotAsync(CancellationToken cancellationToken) => Task.FromResult(slot);
 
         public Task<bool> IsInRecoveryAsync(CancellationToken cancellationToken) => Task.FromResult(inRecovery);
-
-        public Task<long> GetSystemIdentifierAsync(CancellationToken cancellationToken) => Task.FromResult(systemIdentifier);
     }
 
     private sealed class NoOpPartitionRegistryClient : IPartitionRegistryClient

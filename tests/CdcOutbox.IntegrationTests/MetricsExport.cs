@@ -14,11 +14,19 @@ internal static class MetricsExport
     }
 
     /// <summary>
-    /// Прочитать значение серии метрики слока из экспорта; null, если серии нет.
+    /// Прочитать значение серии метрики слота из экспорта; null, если серии нет.
     /// </summary>
-    public static double? ReadValue(string text, string metric, string slotName)
+    public static double? ReadValue(string text, string metric, string slotName) =>
+        ReadValueByPrefix(text, $"{metric}{{slot=\"{slotName}\"}} ");
+
+    /// <summary>
+    /// Прочитать значение серии метрики слота с указанной причиной; null, если серии нет.
+    /// </summary>
+    public static double? ReadValue(string text, string metric, string slotName, string reason) =>
+        ReadValueByPrefix(text, $"{metric}{{slot=\"{slotName}\",reason=\"{reason}\"}} ");
+
+    private static double? ReadValueByPrefix(string text, string prefix)
     {
-        var prefix = $"{metric}{{slot=\"{slotName}\"}} ";
         foreach (var line in text.Split('\n'))
         {
             if (line.StartsWith(prefix, StringComparison.Ordinal)

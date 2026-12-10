@@ -37,7 +37,7 @@ public sealed class HeartbeatPipelineTests(IntegrationFixture fixture)
 
         var registry = new CollectorRegistry();
         var metrics = new OutboxMetrics(registry, slotName);
-        var progress = new ReplicationProgress();
+        var progress = await fixture.CreateReplicationProgressAsync();
         var processorOptions = Options.Create(new ProcessorOptions
         {
             CheckpointIntervalSeconds = 2,
@@ -53,6 +53,7 @@ public sealed class HeartbeatPipelineTests(IntegrationFixture fixture)
             metrics,
             progress,
             checkpointStore,
+            fixture.CreateMalformedMessageHandler(metrics),
             NullLogger<OutboxPublisher>.Instance);
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
@@ -115,6 +116,7 @@ public sealed class HeartbeatPipelineTests(IntegrationFixture fixture)
             metrics,
             progress,
             checkpointStore,
+            fixture.CreateMalformedMessageHandler(metrics),
             NullLogger<OutboxPublisher>.Instance);
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));

@@ -12,10 +12,8 @@ using NpgsqlTypes;
 namespace CdcOutbox.Core.Partitions;
 
 /// <summary>
-/// Автоматическое восстановление доставки 24/7 при потере/инвалидации слота, смене кластера или timeline PostgreSQL:
-/// пересоздаёт failover-слот (<c>LSN_A</c>), снимает согласованный снапшот страховочных партиций
-/// (<c>REPEATABLE READ</c>, <c>LSN_B &gt;= LSN_A</c>) по точной нижней границе незапечатанных/недоставленных партиций
-/// из <c>outbox.partition_registry</c>, досылает события в Kafka keyset-пачками и фиксирует новый checkpoint (<c>LSN_A</c>).
+/// Автовосстановление доставки из страховочных партиций, когда чтение WAL нельзя продолжить с прежней позиции:
+/// после потери или инвалидации слота, смены кластера или timeline PostgreSQL, а также при запуске без сохранённого checkpoint.
 /// </summary>
 public sealed class PartitionRecoveryService(
     IOptions<PartitionOptions> partitionOptions,
@@ -30,14 +28,14 @@ public sealed class PartitionRecoveryService(
     private readonly PartitionOptions _options = partitionOptions.Value;
 
     /// <summary>
-    /// Выполнить полное автоматическое восстановление (или первичную инициализацию) без потери данных (at-least-once)
-    /// под сессионным advisory lock закреплённого соединения к primary.
+    /// Выполнить полное автоматическое восстановление (или первичную инициализацию) без потери данных (at-least-once):
+    /// доставить в Kafka события, которые могли не дойти, и зафиксировать checkpoint, с которого продолжается чтение WAL.
     /// </summary>
-    /// <param name="session">Закреплённое соединение к primary PostgreSQL, удерживающее advisory lock слота.</param>
+    /// <param name="session">Закреплённое соединение к primary PostgreSQL.</param>
     /// <param name="previousState">Последнее состояние checkpoint из Kafka; null, если checkpoint отсутствовал.</param>
     /// <param name="reason">Причина запуска восстановления для журнала.</param>
     /// <param name="keepExistingHealthySlot">Не пересоздавать живой неинвалидированный слот (холодный старт без checkpoint при существующем слоте).</param>
-    /// <param name="isColdStart">Признак первичной инициализации без checkpoint (при пустой таблице не инкрементирует счётчик аварий).</param>
+    /// <param name="isColdStart">Признак первичной инициализации без checkpoint.</param>
     /// <param name="cancellationToken">Токен остановки.</param>
     /// <returns>Количество восстановленных и опубликованных сообщений.</returns>
     public async Task<long> RecoverAsync(
@@ -241,8 +239,7 @@ public sealed class PartitionRecoveryService(
                 break;
             }
 
-            await publisher.PublishRecoveryBatchAsync(batch, cancellationToken);
-            recoveredCount += batch.Count;
+            recoveredCount += await publisher.PublishRecoveryBatchAsync(batch, cancellationToken);
 
             if (batch.Count < batchSize)
             {

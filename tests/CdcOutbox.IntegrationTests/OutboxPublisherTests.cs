@@ -32,7 +32,7 @@ public sealed class OutboxPublisherTests(IntegrationFixture fixture)
 
         var registry = new CollectorRegistry();
         var metrics = new OutboxMetrics(registry, slotName);
-        var progress = new ReplicationProgress();
+        var progress = await fixture.CreateReplicationProgressAsync();
         var processorOptions = Options.Create(new ProcessorOptions
         {
             BatchSize = 16,
@@ -55,6 +55,7 @@ public sealed class OutboxPublisherTests(IntegrationFixture fixture)
             progress,
             TimeProvider.System,
             metrics,
+            fixture.CreateMalformedMessageHandler(metrics),
             NullLogger<OutboxSlotReader>.Instance);
         var publisher = CreatePublisher(metrics, progress, slotName, checkpointTopic, checkpointIntervalSeconds: 1);
 
@@ -145,6 +146,7 @@ public sealed class OutboxPublisherTests(IntegrationFixture fixture)
                 Options.Create(new ReplicationOptions { SlotName = slotName }),
                 TimeProvider.System,
                 NullLogger<CheckpointStore>.Instance),
+            fixture.CreateMalformedMessageHandler(metrics),
             NullLogger<OutboxPublisher>.Instance);
 
     private static async Task<string> WaitForExportAsync(CollectorRegistry registry, string expected, TimeSpan? timeout = null)

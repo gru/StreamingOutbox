@@ -1,3 +1,4 @@
+using CdcOutbox.Core.Processing;
 using Prometheus;
 
 namespace CdcOutbox.Core.Metrics;
@@ -12,6 +13,7 @@ public sealed class OutboxMetrics
     private readonly Gauge _lastIterationTimestamp;
     private readonly Gauge _readMessages;
     private readonly Counter _errors;
+    private readonly Counter _skippedMessages;
     private readonly Counter _sentMessages;
     private readonly Counter _heartbeats;
     private readonly Histogram _publishLatency;
@@ -58,6 +60,11 @@ public sealed class OutboxMetrics
             "outbox_processor_errors_total",
             "Общее количество ошибок работы экземпляра outbox-процессора.",
             new CounterConfiguration { LabelNames = new[] { "slot" } });
+
+        _skippedMessages = factory.CreateCounter(
+            "outbox_skipped_messages_total",
+            "Количество пропущенных некорректных данных (ошибки формата): кадр OBX или сообщение с некорректными заголовками.",
+            new CounterConfiguration { LabelNames = new[] { "slot", "reason" } });
 
         _sentMessages = factory.CreateCounter(
             "outbox_processor_sent_messages_total",
@@ -179,6 +186,15 @@ public sealed class OutboxMetrics
     public void RegisterError()
     {
         _errors.WithLabels(_slotName).Inc();
+    }
+
+    /// <summary>
+    /// Зарегистрировать пропуск некорректных данных.
+    /// </summary>
+    /// <param name="kind">Вид некорректных данных.</param>
+    public void RegisterSkippedMessage(MalformedMessageKind kind)
+    {
+        _skippedMessages.WithLabels(_slotName, ReasonLabel(kind)).Inc();
     }
 
     /// <summary>
@@ -334,4 +350,11 @@ public sealed class OutboxMetrics
             _partitionRecoveredMessages.WithLabels(_slotName).Inc(count);
         }
     }
+
+    private static string ReasonLabel(MalformedMessageKind kind) => kind switch
+    {
+        MalformedMessageKind.Frame => "frame",
+        MalformedMessageKind.Headers => "headers",
+        _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, "Неизвестный вид некорректных данных."),
+    };
 }

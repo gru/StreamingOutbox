@@ -20,6 +20,7 @@ namespace CdcOutbox.UnitTests;
 public sealed class OutboxPublisherTests
 {
     private const string SlotName = "outbox_unit_slot";
+    private static readonly ClusterIdentity Identity = new(741852963L, 1);
 
     [Fact]
     public async Task Publish_SendsKeyBodyTopicAndCreateTimeTimestamp()
@@ -89,37 +90,89 @@ public sealed class OutboxPublisherTests
         producer.Produced[1].Message.Headers.ShouldNotBeNull().Count.ShouldBe(0);
     }
 
-    [Fact]
-    public async Task Publish_BrokenHeaders_StopsNewMessagesAndCountsErrors()
+    [Theory]
+    [InlineData("не json")]
+    [InlineData("null")]
+    [InlineData("{\"x\":null}")]
+    [InlineData("[1,2]")]
+    public async Task Publish_MalformedHeaders_SkipsMessageAndContinuesDelivery(string headers)
     {
         var registry = new CollectorRegistry();
         var metrics = new OutboxMetrics(registry, slotName: "it_slot");
         var producer = new FakeProducer();
-        var logger = new RecordingLogger<OutboxPublisher>();
+        var malformedLogger = new RecordingLogger<MalformedMessageHandler>();
         var channel = Channel.CreateBounded<OutboxMessage>(new BoundedChannelOptions(16));
-        await channel.Writer.WriteAsync(CreateMessage(id: 1, key: "broken", headers: "не json"));
+        await channel.Writer.WriteAsync(CreateMessage(id: 1, key: "broken", headers: headers));
         await channel.Writer.WriteAsync(CreateMessage(id: 2, key: "valid", headers: "{}"));
         channel.Writer.Complete();
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
 
-        var publishing = CreatePublisher(producer, metrics, logger: logger)
+        await CreatePublisher(producer, metrics, malformedLogger: malformedLogger)
             .PublishAsync(channel.Reader, cts.Token);
-        var logged = await TestWait.WaitForAsync(
-            () => logger.Entries.Any(entry => entry.Level == LogLevel.Error && entry.Message.Contains("Заголовки")),
-            TimeSpan.FromSeconds(10));
 
-        logged.ShouldBeTrue();
-        await cts.CancelAsync();
-        await SwallowAsync(publishing);
-
-        producer.Produced.Count.ShouldBe(1);
-        Encoding.UTF8.GetString(producer.Produced[0].Message.Key).ShouldBe("valid");
+        // пропущенное сообщение не отправлено и не попало в очередь повторов: цикл завершился
+        ProducedKeys(producer).ShouldBe(["valid"]);
+        var entry = malformedLogger.Entries.ShouldHaveSingleItem();
+        entry.Level.ShouldBe(LogLevel.Error);
+        entry.Message.ShouldContain("Headers");
         var text = await MetricsExport.ExportAsync(registry);
         text.ShouldContain("outbox_processor_sent_messages_total{slot=\"it_slot\"} 1");
-        var errorLine = text
-            .Split('\n')
-            .Single(line => line.StartsWith("outbox_processor_errors_total{", StringComparison.Ordinal));
-        errorLine.ShouldNotEndWith(" 0");
+        text.ShouldContain("outbox_skipped_messages_total{slot=\"it_slot\",reason=\"headers\"} 1");
+        text.ShouldContain("outbox_processor_errors_total{slot=\"it_slot\"} 1");
+        text.ShouldContain("outbox_processor_pending_events_current{slot=\"it_slot\"} 0");
+    }
+
+    [Fact]
+    public async Task Publish_MalformedHeaders_InMiddleBatch_DoesNotStopWatermark()
+    {
+        var registry = new CollectorRegistry();
+        var metrics = new OutboxMetrics(registry, slotName: "it_slot");
+        var producer = new FakeProducer();
+        var progress = new ReplicationProgress();
+        var channel = Channel.CreateBounded<OutboxMessage>(new BoundedChannelOptions(16));
+        await channel.Writer.WriteAsync(CreateMessage(id: 1, key: "1", transactionEndLsn: 0x100));
+        await channel.Writer.WriteAsync(CreateMessage(id: 2, key: "broken", headers: "не json"));
+        await channel.Writer.WriteAsync(CreateMessage(id: 3, key: "3", transactionEndLsn: 0x300));
+        channel.Writer.Complete();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        await CreatePublisher(producer, metrics, progress: progress)
+            .PublishAsync(channel.Reader, cts.Token);
+
+        // пропуск — не сбой доставки: позиции более поздних сообщений учитываются
+        progress.DeliveredPosition.ShouldBe(0x300UL);
+        ProducedKeys(producer).ShouldBe(["1", "3"]);
+    }
+
+    [Fact]
+    public async Task Publish_MalformedHeaders_LastOfSourceTransaction_PositionMarkerCarriesItsLsn()
+    {
+        var registry = new CollectorRegistry();
+        var metrics = new OutboxMetrics(registry, slotName: "it_slot");
+        var producer = new FakeProducer();
+        var progress = new ReplicationProgress();
+        var channel = Channel.CreateBounded<OutboxMessage>(new BoundedChannelOptions(16));
+        await channel.Writer.WriteAsync(CreateMessage(id: 1, key: "1"));
+
+        // последнее сообщение транзакции несло LSN её commit'а: пропуская его, LSN переносит маркер позиции
+        await channel.Writer.WriteAsync(
+            CreateMessage(id: 2, key: "broken", headers: "не json", transactionEndLsn: 0x200));
+        channel.Writer.Complete();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        await CreatePublisher(producer, metrics, progress: progress)
+            .PublishAsync(channel.Reader, cts.Token);
+
+        progress.DeliveredPosition.ShouldBe(0x200UL);
+        CheckpointStore.DecodeValue(
+            producer.Produced.Single(entry => entry.Topic == "cdc-checkpoints").Message.Value,
+            offset: 0).Lsn.ShouldBe(0x200UL);
+        var text = await MetricsExport.ExportAsync(registry);
+        text.ShouldContain("outbox_processor_sent_messages_total{slot=\"it_slot\"} 1");
+        text.ShouldContain("outbox_skipped_messages_total{slot=\"it_slot\",reason=\"headers\"} 1");
+
+        // маркер позиции — не heartbeat
+        text.ShouldNotContain("outbox_heartbeats_total{");
     }
 
     [Fact]
@@ -235,7 +288,8 @@ public sealed class OutboxPublisherTests
         var checkpoint = producer.Produced.Single(entry => entry.Topic == "cdc-checkpoints");
         checkpoint.Partition.ShouldBe(new Partition(0));
         Encoding.UTF8.GetString(checkpoint.Message.Key).ShouldBe(SlotName);
-        CheckpointStore.DecodeValue(checkpoint.Message.Value, offset: 0).ShouldBe(0x200UL);
+        CheckpointStore.DecodeValue(checkpoint.Message.Value, offset: 0)
+            .ShouldBe(new CheckpointState(0x200UL, Identity.SystemIdentifier, Identity.Timeline));
         var text = await MetricsExport.ExportAsync(registry);
         text.ShouldContain("outbox_checkpoint_age_seconds{slot=\"it_slot\"} 0");
     }
@@ -289,7 +343,7 @@ public sealed class OutboxPublisherTests
             .PublishAsync(channel.Reader, cts.Token);
 
         var checkpoint = producer.Produced.Single(entry => entry.Topic == "cdc-checkpoints");
-        CheckpointStore.DecodeValue(checkpoint.Message.Value, offset: 0).ShouldBe(0x200UL);
+        CheckpointStore.DecodeValue(checkpoint.Message.Value, offset: 0).Lsn.ShouldBe(0x200UL);
         var text = await MetricsExport.ExportAsync(registry);
         text.ShouldContain("outbox_processor_errors_total{slot=\"it_slot\"} 1");
     }
@@ -341,7 +395,7 @@ public sealed class OutboxPublisherTests
         producer.Produced.Count(entry => entry.Topic == "orders.events").ShouldBe(4);
         var checkpoints = producer.Produced.Where(entry => entry.Topic == "cdc-checkpoints").ToList();
         checkpoints.Count.ShouldBe(2);
-        CheckpointStore.DecodeValue(checkpoints[^1].Message.Value, offset: 0).ShouldBe(0x100UL);
+        CheckpointStore.DecodeValue(checkpoints[^1].Message.Value, offset: 0).Lsn.ShouldBe(0x100UL);
         var text = await MetricsExport.ExportAsync(registry);
         text.ShouldContain("outbox_processor_errors_total{slot=\"it_slot\"} 1");
         text.ShouldContain("outbox_processor_pending_events_current{slot=\"it_slot\"} 0");
@@ -372,7 +426,7 @@ public sealed class OutboxPublisherTests
         var idleSaved = await TestWait.WaitForAsync(
             () => producer.Produced
                 .Where(entry => entry.Topic == "cdc-checkpoints")
-                .Any(entry => CheckpointStore.DecodeValue(entry.Message.Value, offset: 0) == 0x200UL),
+                .Any(entry => CheckpointStore.DecodeValue(entry.Message.Value, offset: 0).Lsn == 0x200UL),
             TimeSpan.FromSeconds(10));
         idleSaved.ShouldBeTrue();
 
@@ -396,7 +450,7 @@ public sealed class OutboxPublisherTests
             .PublishAsync(channel.Reader, cts.Token);
 
         producer.Produced.ShouldHaveSingleItem().Topic.ShouldBe("cdc-checkpoints");
-        CheckpointStore.DecodeValue(producer.Produced[0].Message.Value, offset: 0).ShouldBe(0x100UL);
+        CheckpointStore.DecodeValue(producer.Produced[0].Message.Value, offset: 0).Lsn.ShouldBe(0x100UL);
         producer.TransactionCalls.ShouldContain("commit");
         var text = await MetricsExport.ExportAsync(registry);
         text.ShouldContain("outbox_heartbeats_total{slot=\"it_slot\"} 1");
@@ -432,7 +486,7 @@ public sealed class OutboxPublisherTests
         var idleSaved = await TestWait.WaitForAsync(
             () => producer.Produced
                 .Where(entry => entry.Topic == "cdc-checkpoints")
-                .Any(entry => CheckpointStore.DecodeValue(entry.Message.Value, offset: 0) == 0x200UL),
+                .Any(entry => CheckpointStore.DecodeValue(entry.Message.Value, offset: 0).Lsn == 0x200UL),
             TimeSpan.FromSeconds(10));
         idleSaved.ShouldBeTrue();
 
@@ -463,7 +517,7 @@ public sealed class OutboxPublisherTests
 
         producer.Produced.Count(entry => entry.Topic == "orders.events").ShouldBe(1);
         var checkpoint = producer.Produced.Single(entry => entry.Topic == "cdc-checkpoints");
-        CheckpointStore.DecodeValue(checkpoint.Message.Value, offset: 0).ShouldBe(0x200UL);
+        CheckpointStore.DecodeValue(checkpoint.Message.Value, offset: 0).Lsn.ShouldBe(0x200UL);
         var text = await MetricsExport.ExportAsync(registry);
         text.ShouldContain("outbox_heartbeats_total{slot=\"it_slot\"} 1");
         text.ShouldContain("outbox_processor_sent_messages_total{slot=\"it_slot\"} 1");
@@ -488,7 +542,7 @@ public sealed class OutboxPublisherTests
 
         producer.Produced.Count(entry => entry.Topic == "orders.events").ShouldBe(2);
         var checkpoint = producer.Produced.Single(entry => entry.Topic == "cdc-checkpoints");
-        CheckpointStore.DecodeValue(checkpoint.Message.Value, offset: 0).ShouldBe(0x100UL);
+        CheckpointStore.DecodeValue(checkpoint.Message.Value, offset: 0).Lsn.ShouldBe(0x100UL);
         var text = await MetricsExport.ExportAsync(registry);
         text.ShouldContain("outbox_heartbeats_total{slot=\"it_slot\"} 1");
     }
@@ -519,6 +573,92 @@ public sealed class OutboxPublisherTests
         text.ShouldNotContain("outbox_heartbeats_total{");
     }
 
+    [Fact]
+    public async Task Publish_PositionMarker_CheckpointDue_SavesCheckpointWithoutProducingEvents()
+    {
+        var registry = new CollectorRegistry();
+        var metrics = new OutboxMetrics(registry, slotName: "it_slot");
+        var producer = new FakeProducer();
+        var channel = Channel.CreateBounded<OutboxMessage>(new BoundedChannelOptions(16));
+        await channel.Writer.WriteAsync(CreatePositionMarker(transactionEndLsn: 0x100));
+        channel.Writer.Complete();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        await CreatePublisher(producer, metrics, checkpointIntervalSeconds: 3600)
+            .PublishAsync(channel.Reader, cts.Token);
+
+        producer.Produced.ShouldHaveSingleItem().Topic.ShouldBe("cdc-checkpoints");
+        CheckpointStore.DecodeValue(producer.Produced[0].Message.Value, offset: 0).Lsn.ShouldBe(0x100UL);
+        var text = await MetricsExport.ExportAsync(registry);
+        text.ShouldNotContain("outbox_heartbeats_total{");
+        text.ShouldNotContain("outbox_processor_sent_messages_total{");
+    }
+
+    [Fact]
+    public async Task Publish_PositionMarker_CheckpointNotDue_NoKafkaTransactionAndCheckpointByCadence()
+    {
+        var registry = new CollectorRegistry();
+        var metrics = new OutboxMetrics(registry, slotName: "it_slot");
+        var producer = new FakeProducer();
+        var channel = Channel.CreateBounded<OutboxMessage>(new BoundedChannelOptions(16));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        var publishing = CreatePublisher(producer, metrics, checkpointIntervalSeconds: 1)
+            .PublishAsync(channel.Reader, cts.Token);
+
+        // первая транзакция несёт checkpoint сразу
+        await channel.Writer.WriteAsync(CreateMessage(id: 1, key: "1", transactionEndLsn: 0x100));
+        var firstSaved = await TestWait.WaitForAsync(
+            () => producer.Produced.Any(entry => entry.Topic == "cdc-checkpoints"),
+            TimeSpan.FromSeconds(10));
+        firstSaved.ShouldBeTrue();
+        var beginsAfterEvent = producer.TransactionCalls.Count(call => call == "begin");
+
+        // маркер в пределах каденса: без транзакции Kafka
+        await channel.Writer.WriteAsync(CreatePositionMarker(transactionEndLsn: 0x200));
+        await Task.Delay(300);
+        producer.TransactionCalls.Count(call => call == "begin").ShouldBe(beginsAfterEvent);
+
+        // позиция маркера уходит checkpoint-only транзакцией по каденсу
+        var idleSaved = await TestWait.WaitForAsync(
+            () => producer.Produced
+                .Where(entry => entry.Topic == "cdc-checkpoints")
+                .Any(entry => CheckpointStore.DecodeValue(entry.Message.Value, offset: 0).Lsn == 0x200UL),
+            TimeSpan.FromSeconds(10));
+        idleSaved.ShouldBeTrue();
+
+        channel.Writer.Complete();
+        await publishing;
+
+        producer.TransactionCalls.Count(call => call == "begin").ShouldBe(2);
+        producer.Produced.Count(entry => entry.Topic == "orders.events").ShouldBe(1);
+        var text = await MetricsExport.ExportAsync(registry);
+        text.ShouldNotContain("outbox_heartbeats_total{");
+    }
+
+    [Fact]
+    public async Task Publish_PositionMarkerAfterFailedEvent_DoesNotAdvanceCheckpoint()
+    {
+        var registry = new CollectorRegistry();
+        var metrics = new OutboxMetrics(registry, slotName: "it_slot");
+        var producer = new FakeProducer(CreateFailsAlways("1"));
+        var progress = new ReplicationProgress();
+        var logger = new RecordingLogger<OutboxPublisher>();
+        var channel = Channel.CreateBounded<OutboxMessage>(new BoundedChannelOptions(16));
+        await channel.Writer.WriteAsync(CreateMessage(id: 1, key: "1", transactionEndLsn: 0x100));
+        await channel.Writer.WriteAsync(CreatePositionMarker(transactionEndLsn: 0x200));
+        channel.Writer.Complete();
+
+        // за позицией маркера стоит недоставленное событие — правило доставленного префикса
+        await StopAfterFirstDeliveryFailureAsync(
+            CreatePublisher(producer, metrics, logger: logger, progress: progress),
+            channel.Reader,
+            logger);
+
+        progress.DeliveredPosition.ShouldBe(0UL);
+        producer.Produced.ShouldNotContain(entry => entry.Topic == "cdc-checkpoints");
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -545,7 +685,7 @@ public sealed class OutboxPublisherTests
 
         progress.DeliveredPosition.ShouldBe(0x100UL);
         var checkpoint = producer.Produced.Single(entry => entry.Topic == "cdc-checkpoints");
-        CheckpointStore.DecodeValue(checkpoint.Message.Value, offset: 0).ShouldBe(0x100UL);
+        CheckpointStore.DecodeValue(checkpoint.Message.Value, offset: 0).Lsn.ShouldBe(0x100UL);
         producer.TransactionCalls.ShouldContain("commit");
         ProducedKeys(producer).Count(key => key == "1").ShouldBe(1);
         ProducedKeys(producer).Count(key => key == "3").ShouldBe(1);
@@ -598,7 +738,7 @@ public sealed class OutboxPublisherTests
 
         progress.DeliveredPosition.ShouldBe(0x200UL);
         var checkpoint = producer.Produced.Single(entry => entry.Topic == "cdc-checkpoints");
-        CheckpointStore.DecodeValue(checkpoint.Message.Value, offset: 0).ShouldBe(0x200UL);
+        CheckpointStore.DecodeValue(checkpoint.Message.Value, offset: 0).Lsn.ShouldBe(0x200UL);
         ProducedKeys(producer).Count(key => key == "1").ShouldBe(1);
         ProducedKeys(producer).Count(key => key == "2").ShouldBe(1);
     }
@@ -642,7 +782,7 @@ public sealed class OutboxPublisherTests
         positionAfterRetry.ShouldBe(0UL);
         progress.DeliveredPosition.ShouldBe(0x300UL);
         var checkpoint = producer.Produced.Single(entry => entry.Topic == "cdc-checkpoints");
-        CheckpointStore.DecodeValue(checkpoint.Message.Value, offset: 0).ShouldBe(0x300UL);
+        CheckpointStore.DecodeValue(checkpoint.Message.Value, offset: 0).Lsn.ShouldBe(0x300UL);
     }
 
     [Fact]
@@ -674,9 +814,32 @@ public sealed class OutboxPublisherTests
         progress.DeliveredPosition.ShouldBe(0x400UL);
         var checkpoints = producer.Produced
             .Where(entry => entry.Topic == "cdc-checkpoints")
-            .Select(entry => CheckpointStore.DecodeValue(entry.Message.Value, offset: 0))
+            .Select(entry => CheckpointStore.DecodeValue(entry.Message.Value, offset: 0).Lsn)
             .ToList();
         checkpoints.ShouldBe(new List<ulong> { 0x200UL, 0x400UL });
+    }
+
+    [Fact]
+    public async Task Publish_FinalCheckpointWithoutClusterIdentity_IsNotSavedAndCountsError()
+    {
+        var registry = new CollectorRegistry();
+        var metrics = new OutboxMetrics(registry, slotName: "it_slot");
+        var producer = new FakeProducer(CreateFailsAlways("2"));
+        var logger = new RecordingLogger<OutboxPublisher>();
+        var channel = Channel.CreateBounded<OutboxMessage>(new BoundedChannelOptions(16));
+        await channel.Writer.WriteAsync(CreateMessage(id: 1, key: "1", transactionEndLsn: 0x100));
+        await channel.Writer.WriteAsync(CreateMessage(id: 2, key: "2", transactionEndLsn: 0x200));
+        channel.Writer.Complete();
+
+        // идентичность кластера срока не установлена: доставленный префикс не может быть сохранён без неё
+        await StopAfterFirstDeliveryFailureAsync(
+            CreatePublisher(producer, metrics, logger: logger, establishIdentity: false),
+            channel.Reader,
+            logger);
+
+        producer.Produced.ShouldNotContain(entry => entry.Topic == "cdc-checkpoints");
+        var text = await MetricsExport.ExportAsync(registry);
+        text.ShouldContain("outbox_checkpoint_errors_total{slot=\"it_slot\"} 1");
     }
 
     private static Func<Message<byte[], byte[]>, int, Task<DeliveryResult<byte[], byte[]>>> CreateFailsFirstAttempt(string key)
@@ -728,8 +891,19 @@ public sealed class OutboxPublisherTests
         int retryDelaySeconds = 1,
         int checkpointIntervalSeconds = 3600,
         ILogger<OutboxPublisher>? logger = null,
-        ReplicationProgress? progress = null) =>
-        new(
+        ReplicationProgress? progress = null,
+        bool establishIdentity = true,
+        ILogger<MalformedMessageHandler>? malformedLogger = null)
+    {
+        var effectiveProgress = progress ?? new ReplicationProgress();
+
+        // идентичность кластера срока — как после стартовых проверок
+        if (establishIdentity)
+        {
+            effectiveProgress.SetIdentity(Identity);
+        }
+
+        return new OutboxPublisher(
             producer,
             Options.Create(new ProcessorOptions
             {
@@ -739,9 +913,11 @@ public sealed class OutboxPublisherTests
             }),
             TimeProvider.System,
             metrics,
-            progress ?? new ReplicationProgress(),
+            effectiveProgress,
             CreateCheckpointStore(producer),
+            new MalformedMessageHandler(metrics, malformedLogger ?? NullLogger<MalformedMessageHandler>.Instance),
             logger ?? NullLogger<OutboxPublisher>.Instance);
+    }
 
     private static CheckpointStore CreateCheckpointStore(FakeProducer producer) =>
         new(
@@ -773,6 +949,13 @@ public sealed class OutboxPublisherTests
     private static OutboxMessage CreateHeartbeat(ulong transactionEndLsn)
     {
         var message = OutboxHeartbeatEmitter.CreateMessage();
+        message.TransactionEndLsn = transactionEndLsn;
+        return message;
+    }
+
+    private static OutboxMessage CreatePositionMarker(ulong transactionEndLsn)
+    {
+        var message = OutboxMessage.CreatePositionMarker();
         message.TransactionEndLsn = transactionEndLsn;
         return message;
     }

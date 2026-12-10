@@ -8,6 +8,7 @@ using CdcOutbox.Core.Processing;
 using CdcOutbox.Core.Redundancy;
 using CdcOutbox.Core.Replication;
 using Confluent.Kafka;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Prometheus;
@@ -53,18 +54,6 @@ public sealed class PartitionRecoveryAndMaintenanceTests
     }
 
     [Fact]
-    public void FindRecoveryReason_LegacyCheckpointWithoutSystemIdentifier_HealthySlot_DoesNotTriggerRecovery()
-    {
-        var slot = new SlotCatalogEntry("pgoutput", true, WalStatus: "reserved");
-        var legacyState = new CheckpointState(0x200UL, SystemIdentifier: null, Timeline: null);
-
-        OutboxStartupChecks.FindRecoveryReason(legacyState, slot, currentSystemIdentifier: 2222L, currentTimeline: 2, confirmedFlushDiffBytes: 0L)
-            .ShouldBeNull();
-        OutboxStartupChecks.FindRecoveryReason(legacyState, slot, currentSystemIdentifier: 2222L, currentTimeline: 2, confirmedFlushDiffBytes: -128L)
-            .ShouldBeNull();
-    }
-
-    [Fact]
     public void FindRecoveryReason_MissingSlotOrBehindSlotOrNullFlush_WithCheckpoint_TriggersRecovery()
     {
         var state = new CheckpointState(0x200UL, 1001L, 1);
@@ -99,10 +88,9 @@ public sealed class PartitionRecoveryAndMaintenanceTests
             SealResult = 1,
             DropSequence = new Queue<int>([1, 0, 1, 0]),
         };
-        var catalog = new FakeSlotCatalog(inRecovery: false, systemIdentifier: 777L);
+        var catalog = new FakeSlotCatalog(inRecovery: false);
         var progress = new ReplicationProgress();
-        progress.SetSystemIdentifier(777L);
-        progress.SetTimeline(2);
+        progress.SetIdentity(new ClusterIdentity(777L, 2));
         progress.SetInitialCheckpointedPosition(0x500UL);
 
         var prometheus = new CollectorRegistry();
@@ -163,7 +151,7 @@ public sealed class PartitionRecoveryAndMaintenanceTests
     }
 
     [Fact]
-    public async Task MaintenanceWorker_SkipsDropWhenNoCheckpointOrSystemIdentifierMissing()
+    public async Task MaintenanceWorker_SkipsDropWithoutCheckpointOrIdentity()
     {
         var registryClient = new RecordingPartitionRegistryClient
         {
@@ -171,7 +159,7 @@ public sealed class PartitionRecoveryAndMaintenanceTests
             SealResult = 1,
             DropSequence = new Queue<int>([1, 1, 1, 0]),
         };
-        var catalog = new FakeSlotCatalog(inRecovery: false, systemIdentifier: 999L);
+        var catalog = new FakeSlotCatalog(inRecovery: false);
         var progress = new ReplicationProgress();
         var metrics = new OutboxMetrics(new CollectorRegistry(), slotName: "it_slot");
 
@@ -184,20 +172,19 @@ public sealed class PartitionRecoveryAndMaintenanceTests
             metrics,
             NullLogger<OutboxPartitionMaintenanceWorker>.Instance);
 
-        // 1. Без checkpoint и без system_identifier — ensure и seal выполняются, drop пропускается
+        // 1. Без checkpoint и без идентичности кластера — ensure и seal выполняются, drop пропускается
         await worker.RunCycleAsync(CancellationToken.None);
         registryClient.EnsureCalls.ShouldBe(1);
         registryClient.SealCalls.ShouldBe(1);
         registryClient.DropCalls.ShouldBe(0);
 
-        // 2. Checkpoint и system_identifier есть, но timeline ещё не зафиксирован — drop пропускается
+        // 2. Checkpoint есть, идентичности кластера нет — drop пропускается
         progress.MarkCheckpointed(0x900UL, DateTime.UtcNow);
-        progress.SetSystemIdentifier(999L);
         await worker.RunCycleAsync(CancellationToken.None);
         registryClient.DropCalls.ShouldBe(0);
 
-        // 3. Все три значения заданы — drop выгребает все готовые партиции отдельными короткими вызовами до 0
-        progress.SetTimeline(3);
+        // 3. Checkpoint и идентичность заданы — drop выгребает все готовые партиции отдельными короткими вызовами до 0
+        progress.SetIdentity(new ClusterIdentity(999L, 3));
         await worker.RunCycleAsync(CancellationToken.None);
         registryClient.DropCalls.ShouldBe(4);
         registryClient.LastDropCheckpointLsn.ShouldBe(0x900UL);
@@ -214,7 +201,7 @@ public sealed class PartitionRecoveryAndMaintenanceTests
     public async Task MaintenanceWorker_StandbyOrSqlError_DoesNotThrow()
     {
         var registryClient = new RecordingPartitionRegistryClient { ThrowOnEnsure = new InvalidOperationException("transient") };
-        var catalog = new FakeSlotCatalog(inRecovery: true, systemIdentifier: 100L);
+        var catalog = new FakeSlotCatalog(inRecovery: true);
         var prometheus = new CollectorRegistry();
         var metrics = new OutboxMetrics(prometheus, slotName: "it_slot");
 
@@ -237,7 +224,7 @@ public sealed class PartitionRecoveryAndMaintenanceTests
     }
 
     [Fact]
-    public async Task PublishRecoveryBatch_CommitsAtomically_FailsFastOnMalformedHeaders_AndHandlesFencingWithoutPendingLeak()
+    public async Task PublishRecoveryBatch_CommitsAtomically_SkipsMalformedHeaders_AndHandlesFencingWithoutPendingLeak()
     {
         var prometheus = new CollectorRegistry();
         var metrics = new OutboxMetrics(prometheus, slotName: "it_slot");
@@ -250,7 +237,8 @@ public sealed class PartitionRecoveryAndMaintenanceTests
             CreateMessage(2, new DateTime(2026, 12, 8, 12, 0, 2, DateTimeKind.Utc)),
         };
 
-        await publisher.PublishRecoveryBatchAsync(batch, CancellationToken.None);
+        var published = await publisher.PublishRecoveryBatchAsync(batch, CancellationToken.None);
+        published.ShouldBe(2);
 
         producer.Produced.Count.ShouldBe(2);
         producer.TransactionCalls.ShouldBe(["begin", "commit"]);
@@ -258,20 +246,42 @@ public sealed class PartitionRecoveryAndMaintenanceTests
         exported.ShouldContain("outbox_processor_sent_messages_total{slot=\"it_slot\"} 2");
         exported.ShouldContain("outbox_processor_pending_events_current{slot=\"it_slot\"} 0");
 
-        // Битые headers (не JSON и null-значение заголовка) -> StartupCheckException ДО BeginTransaction
-        foreach (var badHeader in new[] { "not-json", "{\"x\":null}" })
+        // Битые headers (не JSON и null-значение заголовка) пропускаются до BeginTransaction
+        var mixedRegistry = new CollectorRegistry();
+        var mixedMetrics = new OutboxMetrics(mixedRegistry, slotName: "it_slot");
+        var malformedLogger = new RecordingLogger<MalformedMessageHandler>();
+        var mixedProducer = new FakeProducer();
+        var mixedPublisher = CreatePublisher(mixedProducer, mixedMetrics, new ReplicationProgress(), malformedLogger: malformedLogger);
+        var mixed = new[]
         {
-            var badProducer = new FakeProducer();
-            var badPublisher = CreatePublisher(badProducer, new OutboxMetrics(new CollectorRegistry(), slotName: "it_slot"), new ReplicationProgress());
-            var badBatch = new[]
-            {
-                CreateMessage(10, DateTime.UtcNow, headers: badHeader),
-            };
-            await Should.ThrowAsync<StartupCheckException>(
-                () => badPublisher.PublishRecoveryBatchAsync(badBatch, CancellationToken.None));
-            badProducer.TransactionCalls.ShouldBeEmpty();
-            badProducer.Produced.ShouldBeEmpty();
-        }
+            CreateMessage(10, DateTime.UtcNow, headers: "not-json"),
+            CreateMessage(11, new DateTime(2026, 12, 8, 12, 0, 3, DateTimeKind.Utc)),
+            CreateMessage(12, DateTime.UtcNow, headers: "{\"x\":null}"),
+            CreateMessage(13, new DateTime(2026, 12, 8, 12, 0, 4, DateTimeKind.Utc)),
+        };
+
+        var mixedPublished = await mixedPublisher.PublishRecoveryBatchAsync(mixed, CancellationToken.None);
+
+        mixedPublished.ShouldBe(2);
+        mixedProducer.Produced
+            .Select(produced => Encoding.UTF8.GetString(produced.Message.Key))
+            .ToList()
+            .ShouldBe(["k11", "k13"]);
+        mixedProducer.TransactionCalls.ShouldBe(["begin", "commit"]);
+        malformedLogger.Entries.Count(entry => entry.Level == LogLevel.Error).ShouldBe(2);
+        var mixedExported = await MetricsExport.ExportAsync(mixedRegistry);
+        mixedExported.ShouldContain("outbox_skipped_messages_total{slot=\"it_slot\",reason=\"headers\"} 2");
+        mixedExported.ShouldContain("outbox_processor_sent_messages_total{slot=\"it_slot\"} 2");
+
+        // Пачка целиком из битых headers — без транзакции Kafka
+        var noneProducer = new FakeProducer();
+        var nonePublisher = CreatePublisher(noneProducer, new OutboxMetrics(new CollectorRegistry(), slotName: "it_slot"), new ReplicationProgress());
+        var none = await nonePublisher.PublishRecoveryBatchAsync(
+            [CreateMessage(14, DateTime.UtcNow, headers: "not-json")],
+            CancellationToken.None);
+        none.ShouldBe(0);
+        noneProducer.TransactionCalls.ShouldBeEmpty();
+        noneProducer.Produced.ShouldBeEmpty();
 
         // При fencing на CommitTransaction — LeadershipLostException, abort, 0 sent и 0 утёкших pending_events
         var fencedProducer = new FakeProducer
@@ -320,7 +330,8 @@ public sealed class PartitionRecoveryAndMaintenanceTests
         IProducer<byte[], byte[]> producer,
         OutboxMetrics metrics,
         ReplicationProgress progress,
-        int retryDelaySeconds = 1)
+        int retryDelaySeconds = 1,
+        ILogger<MalformedMessageHandler>? malformedLogger = null)
     {
         var processorOptions = Options.Create(new ProcessorOptions
         {
@@ -340,6 +351,7 @@ public sealed class PartitionRecoveryAndMaintenanceTests
                 Options.Create(new ReplicationOptions { SlotName = "it_slot" }),
                 TimeProvider.System,
                 NullLogger<CheckpointStore>.Instance),
+            new MalformedMessageHandler(metrics, malformedLogger ?? NullLogger<MalformedMessageHandler>.Instance),
             NullLogger<OutboxPublisher>.Instance);
     }
 
@@ -354,7 +366,7 @@ public sealed class PartitionRecoveryAndMaintenanceTests
             CreatedAt = createdAtUtc,
         };
 
-    private sealed class FakeSlotCatalog(bool inRecovery, long systemIdentifier) : IOutboxSlotCatalog
+    private sealed class FakeSlotCatalog(bool inRecovery) : IOutboxSlotCatalog
     {
         public bool InRecovery { get; set; } = inRecovery;
 
@@ -362,8 +374,6 @@ public sealed class PartitionRecoveryAndMaintenanceTests
             Task.FromResult<SlotCatalogEntry?>(new SlotCatalogEntry("pgoutput", true, "reserved"));
 
         public Task<bool> IsInRecoveryAsync(CancellationToken cancellationToken) => Task.FromResult(InRecovery);
-
-        public Task<long> GetSystemIdentifierAsync(CancellationToken cancellationToken) => Task.FromResult(systemIdentifier);
     }
 
     private sealed class RecordingPartitionRegistryClient : IPartitionRegistryClient

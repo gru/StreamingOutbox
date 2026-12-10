@@ -8,6 +8,9 @@ internal sealed class FakeProducer(Func<Message<byte[], byte[]>, int, Task<Deliv
     private readonly Func<Message<byte[], byte[]>, int, Task<DeliveryResult<byte[], byte[]>>> _deliver =
         deliver ?? (static (_, _) => Task.FromResult(new DeliveryResult<byte[], byte[]> { Status = PersistenceStatus.Persisted }));
 
+    private readonly object _gate = new();
+    private readonly List<string> _transactionCalls = [];
+    private readonly List<(string Topic, Partition Partition, Message<byte[], byte[]> Message)> _produced = [];
     private int _attempts;
     private bool _initialized;
 
@@ -27,9 +30,27 @@ internal sealed class FakeProducer(Func<Message<byte[], byte[]>, int, Task<Deliv
     /// </summary>
     public bool Disposed { get; private set; }
 
-    public List<string> TransactionCalls { get; } = [];
+    public List<string> TransactionCalls
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return [.. _transactionCalls];
+            }
+        }
+    }
 
-    public List<(string Topic, Partition Partition, Message<byte[], byte[]> Message)> Produced { get; } = [];
+    public List<(string Topic, Partition Partition, Message<byte[], byte[]> Message)> Produced
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return [.. _produced];
+            }
+        }
+    }
 
     string IClient.Name => "fake";
 
@@ -54,7 +75,7 @@ internal sealed class FakeProducer(Func<Message<byte[], byte[]>, int, Task<Deliv
         Message<byte[], byte[]> message,
         CancellationToken cancellationToken)
     {
-        Produced.Add((topic, Partition.Any, message));
+        AddProduced(topic, Partition.Any, message);
         return _deliver(message, _attempts++);
     }
 
@@ -63,7 +84,7 @@ internal sealed class FakeProducer(Func<Message<byte[], byte[]>, int, Task<Deliv
         Message<byte[], byte[]> message,
         CancellationToken cancellationToken)
     {
-        Produced.Add((topicPartition.Topic, topicPartition.Partition, message));
+        AddProduced(topicPartition.Topic, topicPartition.Partition, message);
         return _deliver(message, _attempts++);
     }
 
@@ -94,17 +115,17 @@ internal sealed class FakeProducer(Func<Message<byte[], byte[]>, int, Task<Deliv
         }
 
         _initialized = true;
-        TransactionCalls.Add("init");
+        RecordCall("init");
     }
 
     void IProducer<byte[], byte[]>.BeginTransaction()
     {
-        TransactionCalls.Add("begin");
+        RecordCall("begin");
     }
 
     void IProducer<byte[], byte[]>.CommitTransaction(TimeSpan timeout)
     {
-        TransactionCalls.Add("commit");
+        RecordCall("commit");
         if (OnCommit?.Invoke() is { } failure)
         {
             throw failure;
@@ -113,7 +134,7 @@ internal sealed class FakeProducer(Func<Message<byte[], byte[]>, int, Task<Deliv
 
     void IProducer<byte[], byte[]>.CommitTransaction()
     {
-        TransactionCalls.Add("commit");
+        RecordCall("commit");
         if (OnCommit?.Invoke() is { } failure)
         {
             throw failure;
@@ -122,12 +143,12 @@ internal sealed class FakeProducer(Func<Message<byte[], byte[]>, int, Task<Deliv
 
     void IProducer<byte[], byte[]>.AbortTransaction(TimeSpan timeout)
     {
-        TransactionCalls.Add("abort");
+        RecordCall("abort");
     }
 
     void IProducer<byte[], byte[]>.AbortTransaction()
     {
-        TransactionCalls.Add("abort");
+        RecordCall("abort");
     }
 
     void IProducer<byte[], byte[]>.SendOffsetsToTransaction(
@@ -140,5 +161,21 @@ internal sealed class FakeProducer(Func<Message<byte[], byte[]>, int, Task<Deliv
     void IDisposable.Dispose()
     {
         Disposed = true;
+    }
+
+    private void AddProduced(string topic, Partition partition, Message<byte[], byte[]> message)
+    {
+        lock (_gate)
+        {
+            _produced.Add((Topic: topic, Partition: partition, Message: message));
+        }
+    }
+
+    private void RecordCall(string call)
+    {
+        lock (_gate)
+        {
+            _transactionCalls.Add(call);
+        }
     }
 }
