@@ -23,6 +23,8 @@ public sealed class PartitionBackupAndRecoveryTests(IntegrationFixture fixture)
     private const string WriterPassword = "it_part_writer_pwd_123";
     private const string ReplPassword = "it_part_repl_pwd_123";
 
+    private static int NextMigrationPort = 5432;
+
     private long _nextExplicitId = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1000L;
 
     [Fact]
@@ -703,6 +705,85 @@ public sealed class PartitionBackupAndRecoveryTests(IntegrationFixture fixture)
         }
     }
 
+    [Fact]
+    public async Task DumpRestore_PartitionMode_RecreatesSlotAndDeliversAllMessagesWithoutLoss()
+    {
+        const int deliveredBefore = 5;
+        const int undelivered = 4;
+        const int deliveredAfter = 3;
+
+        var serverConnectionString = ServerConnectionString();
+        await using var shell = new PgServerShell(serverConnectionString);
+        await using var source = await ThrowawayPgCluster.InitdbAsync(shell, serverConnectionString, TakeMigrationPort());
+        await using var migrated = await ThrowawayPgCluster.InitdbAsync(shell, serverConnectionString, TakeMigrationPort());
+        var world = await CreateMigrationWorldAsync();
+
+        var sourceIdentity = await StartSourceClusterAsync(source, world, deliveredBefore);
+        await WriteMessagesAsync(source.ConnectionString("sys_writer", WriterPassword), world, "backlog", undelivered);
+
+        await DumpAndRestoreAsync(source, migrated);
+
+        await AssertMigratedClusterAsync(migrated, world, sourceIdentity, deliveredBefore + undelivered, expectedSlots: 0);
+        await RunMigratedTermAsync(migrated, world, deliveredBefore + undelivered, deliveredAfter);
+
+        ConsumeAllKeys(world.Kafka.Value, world.EventsTopic, deliveredBefore + undelivered + deliveredAfter)
+            .ShouldBe(
+                MigrationKeys(("before", deliveredBefore), ("backlog", undelivered), ("after", deliveredAfter)),
+                ignoreOrder: true);
+    }
+
+    [Fact]
+    public async Task PgUpgrade_MigratedSlot_PartitionMode_RecreatesSlotAndContinuesWithoutLoss()
+    {
+        const int deliveredBefore = 5;
+        const int deliveredAfter = 3;
+
+        var serverConnectionString = ServerConnectionString();
+        await using var shell = new PgServerShell(serverConnectionString);
+        await using var source = await ThrowawayPgCluster.InitdbAsync(shell, serverConnectionString, TakeMigrationPort());
+        await using var migrated = await ThrowawayPgCluster.InitdbAsync(shell, serverConnectionString, TakeMigrationPort());
+        var world = await CreateMigrationWorldAsync();
+
+        var sourceIdentity = await StartSourceClusterAsync(source, world, deliveredBefore);
+
+        await source.AdvanceSlotToEndAsync(world.SlotName);
+        await UpgradeAsync(source, migrated);
+
+        await AssertMigratedClusterAsync(migrated, world, sourceIdentity, deliveredBefore, expectedSlots: 1);
+        await RunMigratedTermAsync(migrated, world, deliveredBefore, deliveredAfter);
+
+        ConsumeAllKeys(world.Kafka.Value, world.EventsTopic, deliveredBefore + deliveredAfter)
+            .ShouldBe(MigrationKeys(("before", deliveredBefore), ("after", deliveredAfter)), ignoreOrder: true);
+    }
+
+    [Fact]
+    public async Task PgUpgrade_UndeliveredBacklog_PartitionMode_DeliversMessagesFromPartitionsWithoutLoss()
+    {
+        const int deliveredBefore = 5;
+        const int undelivered = 4;
+        const int deliveredAfter = 3;
+
+        var serverConnectionString = ServerConnectionString();
+        await using var shell = new PgServerShell(serverConnectionString);
+        await using var source = await ThrowawayPgCluster.InitdbAsync(shell, serverConnectionString, TakeMigrationPort());
+        await using var migrated = await ThrowawayPgCluster.InitdbAsync(shell, serverConnectionString, TakeMigrationPort());
+        var world = await CreateMigrationWorldAsync();
+
+        var sourceIdentity = await StartSourceClusterAsync(source, world, deliveredBefore);
+        await WriteMessagesAsync(source.ConnectionString("sys_writer", WriterPassword), world, "backlog", undelivered);
+
+        await source.ExecuteAsync("SELECT pg_drop_replication_slot($1)", world.SlotName);
+        await UpgradeAsync(source, migrated);
+
+        await AssertMigratedClusterAsync(migrated, world, sourceIdentity, deliveredBefore + undelivered, expectedSlots: 0);
+        await RunMigratedTermAsync(migrated, world, deliveredBefore + undelivered, deliveredAfter);
+
+        ConsumeAllKeys(world.Kafka.Value, world.EventsTopic, deliveredBefore + undelivered + deliveredAfter)
+            .ShouldBe(
+                MigrationKeys(("before", deliveredBefore), ("backlog", undelivered), ("after", deliveredAfter)),
+                ignoreOrder: true);
+    }
+
     private PipelineTerm CreatePipelineTerm(
         IOptions<PostgresOptions> replPostgres,
         IOptions<ReplicationOptions> replicationOptions,
@@ -920,21 +1001,30 @@ public sealed class PartitionBackupAndRecoveryTests(IntegrationFixture fixture)
         await cmd.ExecuteNonQueryAsync();
     }
 
-    private (string ReplConnString, string WriterConnString) BuildRoleConnectionStrings()
+    private (string ReplConnString, string WriterConnString) BuildRoleConnectionStrings(int? port = null)
     {
-        var baseConnString = fixture.BuildOptions<PostgresOptions>(PostgresOptions.ConfigurationSection).Value.ConnectionString;
-        var replConnString = new NpgsqlConnectionStringBuilder(baseConnString)
+        var baseConnString = ServerConnectionString();
+        var replBuilder = new NpgsqlConnectionStringBuilder(baseConnString)
         {
             Username = "sys_replication",
             Password = ReplPassword,
-        }.ConnectionString;
-        var writerConnString = new NpgsqlConnectionStringBuilder(baseConnString)
+        };
+        var writerBuilder = new NpgsqlConnectionStringBuilder(baseConnString)
         {
             Username = "sys_writer",
             Password = WriterPassword,
-        }.ConnectionString;
-        return (replConnString, writerConnString);
+        };
+        if (port is { } overridePort)
+        {
+            replBuilder.Port = overridePort;
+            writerBuilder.Port = overridePort;
+        }
+
+        return (replBuilder.ConnectionString, writerBuilder.ConnectionString);
     }
+
+    private string ServerConnectionString() =>
+        fixture.BuildOptions<PostgresOptions>(PostgresOptions.ConfigurationSection).Value.ConnectionString;
 
     private async Task EnsureRolesAndScriptsAsync()
     {
@@ -1023,6 +1113,231 @@ public sealed class PartitionBackupAndRecoveryTests(IntegrationFixture fixture)
         }
 
         throw new FileNotFoundException($"Не найден скрипт infrastructure/postgres/init/{fileName} от каталога тестов.");
+    }
+
+    private static int TakeMigrationPort() => Interlocked.Increment(ref NextMigrationPort);
+
+    private async Task<MigrationWorld> CreateMigrationWorldAsync()
+    {
+        var slotName = IntegrationFixture.NewName();
+        var checkpointTopic = IntegrationFixture.NewName();
+        var eventsTopic = IntegrationFixture.NewName();
+        await fixture.CreateTopicAsync(checkpointTopic, partitions: 1);
+        await fixture.CreateTopicAsync(eventsTopic, partitions: 3);
+
+        return new MigrationWorld(
+            slotName,
+            eventsTopic,
+            fixture.BuildOptions<ReplicationOptions>(
+                ReplicationOptions.ConfigurationSection,
+                ("CdcOutbox:Replication:SlotName", slotName),
+                ("CdcOutbox:Replication:PublicationName", "outbox_wal_publication")),
+            fixture.BuildOptions<OutboxStorageOptions>(
+                OutboxStorageOptions.ConfigurationSection,
+                ("CdcOutbox:Storage:WalMessagePrefix", $"obx_{Guid.NewGuid():N}")),
+            fixture.BuildOptions<KafkaOptions>(
+                KafkaOptions.ConfigurationSection,
+                ("CdcOutbox:Kafka:CheckpointTopic", checkpointTopic)),
+            Options.Create(new ProcessorOptions
+            {
+                BatchSize = 50,
+                CheckpointIntervalSeconds = 1,
+                HeartbeatIntervalSeconds = 10,
+                RetryDelaySeconds = 1,
+                FinalCheckpointWaitSeconds = 5,
+            }),
+            Options.Create(new PartitionOptions
+            {
+                Enabled = true,
+                PrecreateHours = 48,
+                RecoveryBatchSize = 3,
+            }));
+    }
+
+    private async Task<ClusterIdentity> StartSourceClusterAsync(
+        ThrowawayPgCluster source,
+        MigrationWorld world,
+        int deliveredBefore)
+    {
+        await source.StartAsync();
+        string[] initScripts = ["00-roles.sql", "01-appdb-objects.sql", "04-wal-messages.sql", "05-partition-backup.sql"];
+        foreach (var script in initScripts)
+        {
+            await source.PutFileAsync($"{source.RootDirectory}/{script}", File.ReadAllBytes(FindInitScriptPath(script)));
+        }
+
+        foreach (var script in initScripts)
+        {
+            await source.RunAsync(
+                $"{PgServerShell.BinDirectory}/psql -p {source.Port} -U postgres -d postgres -v ON_ERROR_STOP=1 " +
+                $"-v sys_writer_password={WriterPassword} -v sys_replication_password={ReplPassword} " +
+                $"-v sys_monitor_password=it_monitor_pwd_123 -q -f {source.RootDirectory}/{script}");
+        }
+
+        var (replConnString, writerConnString) = BuildRoleConnectionStrings(source.Port);
+        await using (var term = CreateTerm(replConnString, world))
+        {
+            await term.StartupChecks.RunAllAsync(CancellationToken.None);
+            await WriteMessagesAsync(writerConnString, world, "before", deliveredBefore);
+            await RunProcessorUntilDeliveredAsync(term, world.SlotName, deliveredBefore);
+
+            var sourceIdentity = await source.ReadIdentityAsync();
+            var checkpoint = term.CheckpointStore.ReadLatest(CancellationToken.None);
+            checkpoint.ShouldNotBeNull();
+            checkpoint.SystemIdentifier.ShouldBe(sourceIdentity.SystemIdentifier);
+            checkpoint.Timeline.ShouldBe(sourceIdentity.Timeline);
+            return sourceIdentity;
+        }
+    }
+
+    private PipelineTerm CreateTerm(string replConnString, MigrationWorld world) =>
+        CreatePipelineTerm(
+            Options.Create(new PostgresOptions { ConnectionString = replConnString }),
+            world.Replication,
+            world.Storage,
+            world.Kafka,
+            world.Processor,
+            world.Partitions,
+            world.SlotName);
+
+    private static async Task WriteMessagesAsync(string writerConnString, MigrationWorld world, string stage, int count)
+    {
+        for (var i = 1; i <= count; i++)
+        {
+            await PublishDualAsWriterAsync(
+                writerConnString,
+                world.EventsTopic,
+                $"{stage}-{i}",
+                $"{{\"stage\":\"{stage}\",\"seq\":{i}}}",
+                world.Prefix);
+        }
+    }
+
+    private static async Task DumpAndRestoreAsync(ThrowawayPgCluster source, ThrowawayPgCluster migrated)
+    {
+        var bin = PgServerShell.BinDirectory;
+        var files = migrated.RootDirectory;
+        await source.RunAsync(
+            "set -euo pipefail\n" +
+            $"{bin}/pg_dumpall -p {source.Port} -U postgres --globals-only > {files}/globals.sql\n" +
+            $"{bin}/pg_dump -p {source.Port} -U postgres -d outbox > {files}/outbox.sql\n");
+        await source.StopAsync();
+        await migrated.StartAsync();
+        await migrated.RunAsync(
+            "set -euo pipefail\n" +
+            $"{bin}/psql -p {migrated.Port} -U postgres -d postgres -q -f {files}/globals.sql\n" +
+            $"{bin}/psql -p {migrated.Port} -U postgres -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE outbox'\n" +
+            $"{bin}/psql -p {migrated.Port} -U postgres -d outbox -v ON_ERROR_STOP=1 -q -f {files}/outbox.sql\n");
+    }
+
+    private static async Task UpgradeAsync(ThrowawayPgCluster source, ThrowawayPgCluster migrated)
+    {
+        var bin = PgServerShell.BinDirectory;
+        var options =
+            $"--old-bindir={bin} --new-bindir={bin} --old-datadir={source.DataDirectory} " +
+            $"--new-datadir={migrated.DataDirectory} --old-port={source.Port} --new-port={migrated.Port} " +
+            "--socketdir=/var/run/postgresql --no-sync";
+        await source.StopAsync();
+        await migrated.RunAsync($"set -euo pipefail\ncd {migrated.RootDirectory}\n{bin}/pg_upgrade {options} --check");
+        await migrated.RunAsync($"set -euo pipefail\ncd {migrated.RootDirectory}\n{bin}/pg_upgrade {options}");
+        await migrated.StartAsync();
+    }
+
+    private static async Task AssertMigratedClusterAsync(
+        ThrowawayPgCluster migrated,
+        MigrationWorld world,
+        ClusterIdentity sourceIdentity,
+        int expectedRows,
+        int expectedSlots)
+    {
+        var identity = await migrated.ReadIdentityAsync();
+        identity.SystemIdentifier.ShouldNotBe(sourceIdentity.SystemIdentifier);
+
+        (await migrated.QueryAsync("SELECT count(*) FROM outbox.messages_partitioned", r => r.GetInt64(0)))
+            .ShouldHaveSingleItem().ShouldBe(expectedRows);
+        (await migrated.QueryAsync("SELECT count(*) FROM outbox.partition_registry", r => r.GetInt64(0)))
+            .ShouldHaveSingleItem().ShouldBeGreaterThanOrEqualTo(49L);
+        (await migrated.QueryAsync(
+            "SELECT count(*) FROM pg_publication WHERE pubname = 'outbox_wal_publication'",
+            r => r.GetInt64(0)))
+            .ShouldHaveSingleItem().ShouldBe(1L);
+        (await migrated.QueryAsync(
+            "SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace " +
+            "WHERE n.nspname = 'outbox' AND p.proname IN ('emit_frame', 'emit_message', 'publish_message', " +
+            "'ensure_partitions', 'seal_closed_partitions', 'drop_delivered_partitions')",
+            r => r.GetInt64(0)))
+            .ShouldHaveSingleItem().ShouldBe(6L);
+        (await migrated.QueryAsync(
+            "SELECT rolname, rolcanlogin, rolreplication FROM pg_authid " +
+            "WHERE rolname IN ('sys_replication', 'sys_writer') ORDER BY rolname",
+            r => $"{r.GetString(0)}:{r.GetBoolean(1)}:{r.GetBoolean(2)}"))
+            .ShouldBe(["sys_replication:True:True", "sys_writer:True:False"], ignoreOrder: true);
+        (await migrated.QueryAsync(
+            "SELECT has_function_privilege('sys_writer', " +
+            "'outbox.publish_message(varchar,bytea,bytea,varchar,integer,varchar,timestamptz,text,boolean)', 'EXECUTE'), " +
+            "has_table_privilege('sys_replication', 'outbox.messages_partitioned', 'SELECT'), " +
+            "has_function_privilege('sys_replication', 'outbox.ensure_partitions(integer)', 'EXECUTE')",
+            r => (r.GetBoolean(0), r.GetBoolean(1), r.GetBoolean(2))))
+            .ShouldHaveSingleItem().ShouldBe((true, true, true));
+
+        var slots = await migrated.QueryAsync(
+            "SELECT plugin, failover FROM pg_replication_slots WHERE slot_name = $1",
+            r => (Plugin: r.GetString(0), Failover: r.GetBoolean(1)),
+            world.SlotName);
+        slots.Count.ShouldBe(expectedSlots);
+        slots.ShouldAllBe(slot => slot.Plugin == "pgoutput" && slot.Failover);
+    }
+
+    private async Task RunMigratedTermAsync(
+        ThrowawayPgCluster migrated,
+        MigrationWorld world,
+        int expectedRecovered,
+        int deliveredAfter)
+    {
+        var (replConnString, writerConnString) = BuildRoleConnectionStrings(migrated.Port);
+        await using var term = CreateTerm(replConnString, world);
+        await term.StartupChecks.RunAllAsync(CancellationToken.None);
+
+        var identity = await migrated.ReadIdentityAsync();
+        term.Progress.Identity.ShouldBe(identity);
+        term.Progress.ConfirmedCheckpointForMaintenance.ShouldBeGreaterThan(0UL);
+
+        (await migrated.QueryAsync(
+            "SELECT count(*) FROM pg_replication_slots " +
+            "WHERE slot_name = $1 AND plugin = 'pgoutput' AND failover AND invalidation_reason IS NULL",
+            r => r.GetInt64(0),
+            world.SlotName))
+            .ShouldHaveSingleItem().ShouldBe(1L);
+
+        var exported = await MetricsExport.ExportAsync(term.Registry);
+        MetricsExport.ReadValue(exported, "outbox_partition_auto_recoveries_total", world.SlotName).ShouldBe(1);
+        MetricsExport.ReadValue(exported, "outbox_partition_recovered_messages_total", world.SlotName)
+            .ShouldBe(expectedRecovered);
+
+        var checkpoint = term.CheckpointStore.ReadLatest(CancellationToken.None);
+        checkpoint.ShouldNotBeNull();
+        checkpoint.Lsn.ShouldBeGreaterThan(0UL);
+        checkpoint.SystemIdentifier.ShouldBe(identity.SystemIdentifier);
+        checkpoint.Timeline.ShouldBe(identity.Timeline);
+
+        await WriteMessagesAsync(writerConnString, world, "after", deliveredAfter);
+        var sentBefore = MetricsExport.ReadValue(exported, "outbox_processor_sent_messages_total", world.SlotName) ?? 0;
+        await RunProcessorUntilDeliveredAsync(term, world.SlotName, sentBefore + deliveredAfter);
+    }
+
+    private static string[] MigrationKeys(params (string Stage, int Count)[] stages) =>
+        stages.SelectMany(stage => Enumerable.Range(1, stage.Count).Select(i => $"{stage.Stage}-{i}")).ToArray();
+
+    private sealed record MigrationWorld(
+        string SlotName,
+        string EventsTopic,
+        IOptions<ReplicationOptions> Replication,
+        IOptions<OutboxStorageOptions> Storage,
+        IOptions<KafkaOptions> Kafka,
+        IOptions<ProcessorOptions> Processor,
+        IOptions<PartitionOptions> Partitions)
+    {
+        public string Prefix => Storage.Value.WalMessagePrefix;
     }
 
     private sealed class PipelineTerm(

@@ -152,6 +152,8 @@ DROP TABLE outbox.messages_YYYYMMDD_HH"]
   4. Есть сохранённый checkpoint, но слот отсутствует на primary.
   5. Есть сохранённый checkpoint, но у слота пустой `confirmed_flush_lsn` или `confirmed_flush_lsn > checkpoint.Lsn`.
 
+**Обновление PostgreSQL (pg_upgrade, dump/restore).** Оба пути приводят в кластер, созданный заново `initdb`, — с другим `system_identifier`, поэтому старт после обновления попадает в условие 3: слот пересоздаётся (перенесённый pg_upgrade — тоже), а нижняя граница по реестру не вычисляется (она имеет смысл только при совпадении `system_identifier` и timeline) — перечитываются **все** оставшиеся строки `messages_partitioned`. Уже доставленные до обновления строки уходят повторно (дубликаты допустимы), недоставленные — доставляются: потери нет, пока их страховочные строки не удалены обслуживанием партиций. Предусловия pg_upgrade и порядок шагов — AGENTS.md «Порядок обновления PostgreSQL»; репетиция — интеграционные тесты `DumpRestore_PartitionMode_…`, `PgUpgrade_MigratedSlot_…`, `PgUpgrade_UndeliveredBacklog_…`.
+
 ### Шаги восстановления (`PartitionRecoveryService`)
 
 ```mermaid

@@ -9,7 +9,7 @@
 | `src/CdcOutbox.Core` | вся логика стриминга: чтение слота, парсинг, публикация в Kafka, контрольные точки, лидерство Active-Passive, метрики, конфигурация |
 | `src/CdcOutbox.Host` | хост сервиса (ASP.NET Core): `Program.cs`, health-эндпоинты, `/metrics`, бюджет остановки |
 | `tests/CdcOutbox.UnitTests` | unit-тесты продукта — чистая логика без живых PostgreSQL/Kafka |
-| `tests/CdcOutbox.IntegrationTests` | интеграционные тесты на реальных PostgreSQL/Kafka (одноразовый мини-стенд `docker-compose.tests.yml`) |
+| `tests/CdcOutbox.IntegrationTests` | интеграционные тесты на реальных PostgreSQL/Kafka (одноразовый мини-стенд `docker-compose.tests.yml`); тесты восстановления после pg_upgrade/dump/restore поднимают одноразовые кластеры внутри `pg-it` (`initdb`/`pg_ctl`/`pg_dump`/`pg_upgrade` через суперпользовательский `COPY … TO PROGRAM`) |
 | `testloop/Writer` | генератор нагрузки: пишет батчи в WAL одним кадром OBX v1 (`outbox.emit_frame`), HTTP `:18080` |
 | `testloop/Writer.UnitTests` | unit-тесты Writer |
 | `testloop/KafkaValidator` | валидатор доставки: независимый консюмер Kafka, сверяет прогоны Writer (missing/extra/dup), HTTP `:18083` |
