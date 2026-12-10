@@ -98,17 +98,17 @@ public sealed class OutboxSlotReaderTests
     }
 
     [Fact]
-    public void FindReadingIssue_DecodeError_MentionsReread()
+    public void FindReadingIssue_UnexpectedFrameworkErrors_FallBackToGenericText()
     {
+        // ошибки формата кадра перехватываются читателем на месте — до классификации не доходят
         var formatIssue = OutboxSlotReader.FindReadingIssue(new FormatException("Обрыв кадра OBX при чтении поля topic"));
         formatIssue.IsTerminal.ShouldBeFalse();
-        formatIssue.Description.ShouldContain("декодирования");
-        formatIssue.Description.ShouldContain("перечитано");
+        formatIssue.Description.ShouldContain("Неожиданная");
 
-        var invalidFrameIssue = OutboxSlotReader.FindReadingIssue(
+        var stateIssue = OutboxSlotReader.FindReadingIssue(
             new InvalidOperationException("Кадр OBX не соответствует контракту"));
-        invalidFrameIssue.IsTerminal.ShouldBeFalse();
-        invalidFrameIssue.Description.ShouldContain("декодирования");
+        stateIssue.IsTerminal.ShouldBeFalse();
+        stateIssue.Description.ShouldContain("Неожиданная");
     }
 
     [Fact]

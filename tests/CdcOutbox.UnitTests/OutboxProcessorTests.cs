@@ -281,6 +281,7 @@ public sealed class OutboxProcessorTests
                     Options.Create(new ReplicationOptions { SlotName = "outbox_unit_slot" }),
                     TimeProvider.System,
                     NullLogger<CheckpointStore>.Instance),
+                new MalformedMessageHandler(metrics, NullLogger<MalformedMessageHandler>.Instance),
                 NullLogger<OutboxPublisher>.Instance),
             effectiveCatalog,
             maintenanceWorker,

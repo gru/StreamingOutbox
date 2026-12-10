@@ -136,6 +136,7 @@ public sealed class WalMessagesDeliveryTests(IntegrationFixture fixture)
             progress,
             TimeProvider.System,
             metrics,
+            fixture.CreateMalformedMessageHandler(metrics),
             NullLogger<OutboxSlotReader>.Instance);
 
         var kafkaOptions = fixture.BuildOptions<KafkaOptions>(
@@ -154,6 +155,7 @@ public sealed class WalMessagesDeliveryTests(IntegrationFixture fixture)
             metrics,
             progress,
             checkpointStore,
+            fixture.CreateMalformedMessageHandler(metrics),
             NullLogger<OutboxPublisher>.Instance);
 
         await RunPipelineUntilDeliveredAsync(reader, publisher, progress, registry, slotName, expectedCount: 6);
@@ -227,6 +229,7 @@ public sealed class WalMessagesDeliveryTests(IntegrationFixture fixture)
             progress,
             TimeProvider.System,
             metrics,
+            fixture.CreateMalformedMessageHandler(metrics),
             NullLogger<OutboxSlotReader>.Instance);
         var checkpointStore = new CheckpointStore(
             fixture.TransactionalProducer,
@@ -243,6 +246,7 @@ public sealed class WalMessagesDeliveryTests(IntegrationFixture fixture)
             metrics,
             progress,
             checkpointStore,
+            fixture.CreateMalformedMessageHandler(metrics),
             NullLogger<OutboxPublisher>.Instance);
 
         await RunPipelineUntilMetricAsync(reader, publisher, progress, registry, slotName, "outbox_heartbeats_total", expected: 2);

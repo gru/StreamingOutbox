@@ -8,6 +8,7 @@ using Confluent.Kafka;
 using Confluent.Kafka.Admin;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Npgsql;
@@ -131,6 +132,25 @@ public sealed class IntegrationFixture : IDisposable
         return lsn.Single();
     }
 
+    // кадры одной транзакции источника: в WAL они идут между общими BEGIN и COMMIT
+    public async Task EmitFramesInTransactionAsync(string prefix, params byte[][] frames)
+    {
+        await using var connection = await OpenConnectionAsync();
+        await using var transaction = await connection.BeginTransactionAsync();
+        foreach (var frame in frames)
+        {
+            await using var command = new NpgsqlCommand(
+                "SELECT pg_logical_emit_message(true, $1, $2)",
+                connection,
+                transaction);
+            command.Parameters.Add(new() { Value = prefix });
+            command.Parameters.Add(new() { Value = frame });
+            await command.ExecuteNonQueryAsync();
+        }
+
+        await transaction.CommitAsync();
+    }
+
     // идентичность кластера primary читается с сервера: ридер сверяет её с IDENTIFY_SYSTEM
     public async Task<ReplicationProgress> CreateReplicationProgressAsync()
     {
@@ -150,7 +170,8 @@ public sealed class IntegrationFixture : IDisposable
         string slotName,
         IOptions<ProcessorOptions> processorOptions,
         ReplicationProgress progress,
-        OutboxMetrics metrics)
+        OutboxMetrics metrics,
+        ILogger<MalformedMessageHandler>? malformedLogger = null)
     {
         var postgresOptions = BuildOptions<PostgresOptions>(PostgresOptions.ConfigurationSection);
         var storageOptions = Options.Create(new OutboxStorageOptions { WalMessagePrefix = prefix });
@@ -163,8 +184,14 @@ public sealed class IntegrationFixture : IDisposable
             progress,
             TimeProvider.System,
             metrics,
+            CreateMalformedMessageHandler(metrics, malformedLogger),
             NullLogger<OutboxSlotReader>.Instance);
     }
+
+    public MalformedMessageHandler CreateMalformedMessageHandler(
+        OutboxMetrics metrics,
+        ILogger<MalformedMessageHandler>? logger = null) =>
+        new(metrics, logger ?? NullLogger<MalformedMessageHandler>.Instance);
 
     public OutboxHeartbeatEmitter CreateHeartbeat(
         string slotName,

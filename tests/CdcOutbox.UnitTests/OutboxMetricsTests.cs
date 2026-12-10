@@ -1,4 +1,5 @@
 using CdcOutbox.Core.Metrics;
+using CdcOutbox.Core.Processing;
 using Prometheus;
 using Shouldly;
 using Xunit;
@@ -48,6 +49,22 @@ public sealed class OutboxMetricsTests
 
         var text = await MetricsExport.ExportAsync(registry);
         text.ShouldContain("outbox_processor_errors_total{slot=\"it_slot\"} 2");
+    }
+
+    [Fact]
+    public async Task RegisterSkippedMessage_IncreasesPerReason()
+    {
+        var registry = new CollectorRegistry();
+        var metrics = new OutboxMetrics(registry, slotName: "it_slot");
+
+        metrics.RegisterSkippedMessage(MalformedMessageKind.Frame);
+        metrics.RegisterSkippedMessage(MalformedMessageKind.Frame);
+        metrics.RegisterSkippedMessage(MalformedMessageKind.Headers);
+
+        var text = await MetricsExport.ExportAsync(registry);
+        text.ShouldContain("# HELP outbox_skipped_messages_total");
+        text.ShouldContain("outbox_skipped_messages_total{slot=\"it_slot\",reason=\"frame\"} 2");
+        text.ShouldContain("outbox_skipped_messages_total{slot=\"it_slot\",reason=\"headers\"} 1");
     }
 
     [Fact]

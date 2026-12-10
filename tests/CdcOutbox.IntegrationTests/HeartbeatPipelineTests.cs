@@ -53,6 +53,7 @@ public sealed class HeartbeatPipelineTests(IntegrationFixture fixture)
             metrics,
             progress,
             checkpointStore,
+            fixture.CreateMalformedMessageHandler(metrics),
             NullLogger<OutboxPublisher>.Instance);
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
@@ -115,6 +116,7 @@ public sealed class HeartbeatPipelineTests(IntegrationFixture fixture)
             metrics,
             progress,
             checkpointStore,
+            fixture.CreateMalformedMessageHandler(metrics),
             NullLogger<OutboxPublisher>.Instance);
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));

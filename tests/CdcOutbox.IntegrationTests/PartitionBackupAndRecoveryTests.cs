@@ -429,6 +429,79 @@ public sealed class PartitionBackupAndRecoveryTests(IntegrationFixture fixture)
     }
 
     [Fact]
+    public async Task ColdStart_MalformedHeadersInBackupRows_SkippedAndRecoveryCompletes()
+    {
+        await EnsureRolesAndScriptsAsync();
+        await fixture.ExecuteAsync("TRUNCATE outbox.messages_partitioned");
+
+        var (replConnString, writerConnString) = BuildRoleConnectionStrings();
+        var slotName = IntegrationFixture.NewName();
+        var checkpointTopic = IntegrationFixture.NewName();
+        var eventsTopic = IntegrationFixture.NewName();
+        var prefix = $"obx_{Guid.NewGuid():N}";
+
+        await fixture.CreateTopicAsync(checkpointTopic, partitions: 1);
+        await fixture.CreateTopicAsync(eventsTopic, partitions: 3);
+
+        var replPostgres = Options.Create(new PostgresOptions { ConnectionString = replConnString });
+        var replicationOptions = fixture.BuildOptions<ReplicationOptions>(
+            ReplicationOptions.ConfigurationSection,
+            ("CdcOutbox:Replication:SlotName", slotName),
+            ("CdcOutbox:Replication:PublicationName", "outbox_wal_publication"));
+        var storageOptions = fixture.BuildOptions<OutboxStorageOptions>(
+            OutboxStorageOptions.ConfigurationSection,
+            ("CdcOutbox:Storage:WalMessagePrefix", prefix));
+        var kafkaOptions = fixture.BuildOptions<KafkaOptions>(
+            KafkaOptions.ConfigurationSection,
+            ("CdcOutbox:Kafka:CheckpointTopic", checkpointTopic));
+        var processorOptions = Options.Create(new ProcessorOptions
+        {
+            BatchSize = 50,
+            CheckpointIntervalSeconds = 1,
+            HeartbeatIntervalSeconds = 10,
+            RetryDelaySeconds = 1,
+            FinalCheckpointWaitSeconds = 5,
+        });
+        var partitionOptions = Options.Create(new PartitionOptions
+        {
+            Enabled = true,
+            PrecreateHours = 48,
+            RecoveryBatchSize = 2,
+        });
+
+        // 3 строки в страховочной таблице ДО первого запуска; средняя — с некорректными headers
+        await InsertBackupRowAsWriterAsync(writerConnString, eventsTopic, "cold-1", DateTime.UtcNow);
+        await InsertBackupRowAsWriterAsync(writerConnString, eventsTopic, "cold-2", DateTime.UtcNow, headers: "not-json");
+        await InsertBackupRowAsWriterAsync(writerConnString, eventsTopic, "cold-3", DateTime.UtcNow);
+
+        await using (var coldTerm = CreatePipelineTerm(
+            replPostgres,
+            replicationOptions,
+            storageOptions,
+            kafkaOptions,
+            processorOptions,
+            partitionOptions,
+            slotName))
+        {
+            await coldTerm.StartupChecks.RunAllAsync(CancellationToken.None);
+
+            var state = coldTerm.CheckpointStore.ReadLatest(CancellationToken.None);
+            state.ShouldNotBeNull();
+            state.Lsn.ShouldBeGreaterThan(0UL);
+
+            var exported = await MetricsExport.ExportAsync(coldTerm.Registry);
+            MetricsExport.ReadValue(exported, "outbox_partition_auto_recoveries_total", slotName).ShouldBe(1);
+            MetricsExport.ReadValue(exported, "outbox_partition_recovered_messages_total", slotName).ShouldBe(2);
+            MetricsExport.ReadValue(exported, "outbox_skipped_messages_total", slotName, "headers").ShouldBe(1);
+            MetricsExport.ReadValue(exported, "outbox_processor_errors_total", slotName).ShouldBe(1);
+        }
+
+        var deliveredKeys = ConsumeAllKeys(kafkaOptions.Value, eventsTopic, expectedUniqueCount: 2);
+        deliveredKeys.ShouldBe(["cold-1", "cold-3"], ignoreOrder: true);
+        await fixture.ExecuteAsync($"SELECT pg_drop_replication_slot('{slotName}')");
+    }
+
+    [Fact]
     public async Task InterruptedRecovery_AfterPitrWithHighCheckpoint_ResumesAndDeliversAllRows()
     {
         await EnsureRolesAndScriptsAsync();
@@ -476,14 +549,15 @@ public sealed class PartitionBackupAndRecoveryTests(IntegrationFixture fixture)
         var (currentSysId, currentTimeline) = await slotProvisioner.GetPrimaryIdentityAsync(CancellationToken.None);
 
         // Имитируем состояние после PITR с тем же system_identifier: в Kafka сохранился высокий checkpoint C,
-        // который заведомо больше позиции нового слота A, а в таблице лежат 3 недоставленных строки (3-я временно рвёт дочитку).
+        // который заведомо больше позиции нового слота A, а в таблице лежат 3 недоставленных строки
+        // (публикация 2-й пачки прерывается сбоем продюсера).
         // Привязываем метки строго внутрь текущего UTC-часа, чтобы тест не падал в первые 3 секунды нового часа.
         const ulong highPrePitrCheckpoint = 0xFFFF_FFFF_0000_0000UL;
         var nowUtc = DateTime.UtcNow;
         var currentHourStart = new DateTime(nowUtc.Year, nowUtc.Month, nowUtc.Day, nowUtc.Hour, 0, 0, DateTimeKind.Utc);
         await InsertBackupRowAsWriterAsync(writerConnString, eventsTopic, "pitr-1", currentHourStart.AddSeconds(1));
         await InsertBackupRowAsWriterAsync(writerConnString, eventsTopic, "pitr-2", currentHourStart.AddSeconds(2));
-        await InsertBackupRowAsWriterAsync(writerConnString, eventsTopic, "pitr-3", currentHourStart.AddSeconds(3), headers: "not-json");
+        await InsertBackupRowAsWriterAsync(writerConnString, eventsTopic, "pitr-3", currentHourStart.AddSeconds(3));
 
         try
         {
@@ -494,14 +568,15 @@ public sealed class PartitionBackupAndRecoveryTests(IntegrationFixture fixture)
                 kafkaOptions,
                 processorOptions,
                 partitionOptions,
-                slotName))
+                slotName,
+                producer => new FailingBeginProducer(producer, failingCall: 2)))
             {
                 await interruptedTerm.CheckpointStore.SaveTransactionAsync(
                     new CheckpointState(highPrePitrCheckpoint, currentSysId, currentTimeline),
                     CancellationToken.None);
 
                 // Первая попытка фиксирует маркер 0/1, создаёт слот A (< C), коммитит 1-ю пачку и падает на 2-й пачке
-                await Should.ThrowAsync<StartupCheckException>(
+                await Should.ThrowAsync<KafkaException>(
                     () => interruptedTerm.StartupChecks.RunAllAsync(CancellationToken.None));
 
                 var createdSlotLsn = await slotProvisioner.GetConfirmedFlushAsync(CancellationToken.None);
@@ -514,9 +589,7 @@ public sealed class PartitionBackupAndRecoveryTests(IntegrationFixture fixture)
                 midCrashState.SystemIdentifier.ShouldBe(currentSysId);
             }
 
-            // Исправляем причину сбоя 2-й пачки и перезапускаем: благодаря маркеру 0/1 (< A) рестарт ОБЯЗАН дочитать всё
-            await fixture.ExecuteAsync($"UPDATE outbox.messages_partitioned SET headers = '{{}}' WHERE topic = '{eventsTopic}'");
-
+            // Перезапускаем с исправным продюсером: благодаря маркеру 0/1 (< A) рестарт ОБЯЗАН дочитать всё
             await using (var resumedTerm = CreatePipelineTerm(
                 replPostgres,
                 replicationOptions,
@@ -637,7 +710,8 @@ public sealed class PartitionBackupAndRecoveryTests(IntegrationFixture fixture)
         IOptions<KafkaOptions> kafkaOptions,
         IOptions<ProcessorOptions> processorOptions,
         IOptions<PartitionOptions> partitionOptions,
-        string slotName)
+        string slotName,
+        Func<IProducer<byte[], byte[]>, IProducer<byte[], byte[]>>? wrapPublisherProducer = null)
     {
         var registry = new CollectorRegistry();
         var metrics = new OutboxMetrics(registry, slotName);
@@ -666,12 +740,13 @@ public sealed class PartitionBackupAndRecoveryTests(IntegrationFixture fixture)
             NullLogger<CheckpointStore>.Instance);
         var registryClient = new PartitionRegistryClient(replPostgres);
         var publisher = new OutboxPublisher(
-            producer,
+            wrapPublisherProducer?.Invoke(producer) ?? producer,
             processorOptions,
             TimeProvider.System,
             metrics,
             progress,
             checkpointStore,
+            fixture.CreateMalformedMessageHandler(metrics),
             NullLogger<OutboxPublisher>.Instance);
         var recoveryService = new PartitionRecoveryService(
             partitionOptions,
@@ -708,6 +783,7 @@ public sealed class PartitionBackupAndRecoveryTests(IntegrationFixture fixture)
             progress,
             TimeProvider.System,
             metrics,
+            fixture.CreateMalformedMessageHandler(metrics),
             NullLogger<OutboxSlotReader>.Instance);
         var maintenanceWorker = new OutboxPartitionMaintenanceWorker(
             registryClient,
@@ -974,5 +1050,62 @@ public sealed class PartitionBackupAndRecoveryTests(IntegrationFixture fixture)
             admin.Dispose();
             return ValueTask.CompletedTask;
         }
+    }
+
+    // сбой продюсера на заданном по счёту открытии транзакции
+    private sealed class FailingBeginProducer(IProducer<byte[], byte[]> inner, int failingCall) : IProducer<byte[], byte[]>
+    {
+        private int _beginCalls;
+
+        public Handle Handle => inner.Handle;
+
+        public string Name => inner.Name;
+
+        public void BeginTransaction()
+        {
+            if (Interlocked.Increment(ref _beginCalls) == failingCall)
+            {
+                throw new KafkaException(new Error(ErrorCode.Local_Transport));
+            }
+
+            inner.BeginTransaction();
+        }
+
+        public void AbortTransaction(TimeSpan timeout) => inner.AbortTransaction(timeout);
+
+        public void AbortTransaction() => inner.AbortTransaction();
+
+        public void CommitTransaction(TimeSpan timeout) => inner.CommitTransaction(timeout);
+
+        public void CommitTransaction() => inner.CommitTransaction();
+
+        public void InitTransactions(TimeSpan timeout) => inner.InitTransactions(timeout);
+
+        public void SendOffsetsToTransaction(IEnumerable<TopicPartitionOffset> offsets, IConsumerGroupMetadata groupMetadata, TimeSpan timeout) =>
+            inner.SendOffsetsToTransaction(offsets, groupMetadata, timeout);
+
+        public int AddBrokers(string brokers) => inner.AddBrokers(brokers);
+
+        public void SetSaslCredentials(string username, string password) => inner.SetSaslCredentials(username, password);
+
+        public void Dispose() => inner.Dispose();
+
+        public int Flush(TimeSpan timeout) => inner.Flush(timeout);
+
+        public void Flush(CancellationToken cancellationToken = default) => inner.Flush(cancellationToken);
+
+        public int Poll(TimeSpan timeout) => inner.Poll(timeout);
+
+        public void Produce(string topic, Message<byte[], byte[]> message, Action<DeliveryReport<byte[], byte[]>>? deliveryHandler = null) =>
+            inner.Produce(topic, message, deliveryHandler);
+
+        public void Produce(TopicPartition topicPartition, Message<byte[], byte[]> message, Action<DeliveryReport<byte[], byte[]>>? deliveryHandler = null) =>
+            inner.Produce(topicPartition, message, deliveryHandler);
+
+        public Task<DeliveryResult<byte[], byte[]>> ProduceAsync(string topic, Message<byte[], byte[]> message, CancellationToken cancellationToken = default) =>
+            inner.ProduceAsync(topic, message, cancellationToken);
+
+        public Task<DeliveryResult<byte[], byte[]>> ProduceAsync(TopicPartition topicPartition, Message<byte[], byte[]> message, CancellationToken cancellationToken = default) =>
+            inner.ProduceAsync(topicPartition, message, cancellationToken);
     }
 }

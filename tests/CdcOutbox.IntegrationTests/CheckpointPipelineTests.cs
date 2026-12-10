@@ -48,6 +48,7 @@ public sealed class CheckpointPipelineTests(IntegrationFixture fixture)
             metrics,
             progress,
             checkpointStore,
+            fixture.CreateMalformedMessageHandler(metrics),
             NullLogger<OutboxPublisher>.Instance);
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(90));

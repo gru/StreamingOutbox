@@ -8,6 +8,7 @@ using CdcOutbox.Core.Processing;
 using CdcOutbox.Core.Redundancy;
 using CdcOutbox.Core.Replication;
 using Confluent.Kafka;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Prometheus;
@@ -223,7 +224,7 @@ public sealed class PartitionRecoveryAndMaintenanceTests
     }
 
     [Fact]
-    public async Task PublishRecoveryBatch_CommitsAtomically_FailsFastOnMalformedHeaders_AndHandlesFencingWithoutPendingLeak()
+    public async Task PublishRecoveryBatch_CommitsAtomically_SkipsMalformedHeaders_AndHandlesFencingWithoutPendingLeak()
     {
         var prometheus = new CollectorRegistry();
         var metrics = new OutboxMetrics(prometheus, slotName: "it_slot");
@@ -236,7 +237,8 @@ public sealed class PartitionRecoveryAndMaintenanceTests
             CreateMessage(2, new DateTime(2026, 12, 8, 12, 0, 2, DateTimeKind.Utc)),
         };
 
-        await publisher.PublishRecoveryBatchAsync(batch, CancellationToken.None);
+        var published = await publisher.PublishRecoveryBatchAsync(batch, CancellationToken.None);
+        published.ShouldBe(2);
 
         producer.Produced.Count.ShouldBe(2);
         producer.TransactionCalls.ShouldBe(["begin", "commit"]);
@@ -244,20 +246,42 @@ public sealed class PartitionRecoveryAndMaintenanceTests
         exported.ShouldContain("outbox_processor_sent_messages_total{slot=\"it_slot\"} 2");
         exported.ShouldContain("outbox_processor_pending_events_current{slot=\"it_slot\"} 0");
 
-        // Битые headers (не JSON и null-значение заголовка) -> StartupCheckException ДО BeginTransaction
-        foreach (var badHeader in new[] { "not-json", "{\"x\":null}" })
+        // Битые headers (не JSON и null-значение заголовка) пропускаются до BeginTransaction
+        var mixedRegistry = new CollectorRegistry();
+        var mixedMetrics = new OutboxMetrics(mixedRegistry, slotName: "it_slot");
+        var malformedLogger = new RecordingLogger<MalformedMessageHandler>();
+        var mixedProducer = new FakeProducer();
+        var mixedPublisher = CreatePublisher(mixedProducer, mixedMetrics, new ReplicationProgress(), malformedLogger: malformedLogger);
+        var mixed = new[]
         {
-            var badProducer = new FakeProducer();
-            var badPublisher = CreatePublisher(badProducer, new OutboxMetrics(new CollectorRegistry(), slotName: "it_slot"), new ReplicationProgress());
-            var badBatch = new[]
-            {
-                CreateMessage(10, DateTime.UtcNow, headers: badHeader),
-            };
-            await Should.ThrowAsync<StartupCheckException>(
-                () => badPublisher.PublishRecoveryBatchAsync(badBatch, CancellationToken.None));
-            badProducer.TransactionCalls.ShouldBeEmpty();
-            badProducer.Produced.ShouldBeEmpty();
-        }
+            CreateMessage(10, DateTime.UtcNow, headers: "not-json"),
+            CreateMessage(11, new DateTime(2026, 12, 8, 12, 0, 3, DateTimeKind.Utc)),
+            CreateMessage(12, DateTime.UtcNow, headers: "{\"x\":null}"),
+            CreateMessage(13, new DateTime(2026, 12, 8, 12, 0, 4, DateTimeKind.Utc)),
+        };
+
+        var mixedPublished = await mixedPublisher.PublishRecoveryBatchAsync(mixed, CancellationToken.None);
+
+        mixedPublished.ShouldBe(2);
+        mixedProducer.Produced
+            .Select(produced => Encoding.UTF8.GetString(produced.Message.Key))
+            .ToList()
+            .ShouldBe(["k11", "k13"]);
+        mixedProducer.TransactionCalls.ShouldBe(["begin", "commit"]);
+        malformedLogger.Entries.Count(entry => entry.Level == LogLevel.Error).ShouldBe(2);
+        var mixedExported = await MetricsExport.ExportAsync(mixedRegistry);
+        mixedExported.ShouldContain("outbox_skipped_messages_total{slot=\"it_slot\",reason=\"headers\"} 2");
+        mixedExported.ShouldContain("outbox_processor_sent_messages_total{slot=\"it_slot\"} 2");
+
+        // Пачка целиком из битых headers — без транзакции Kafka
+        var noneProducer = new FakeProducer();
+        var nonePublisher = CreatePublisher(noneProducer, new OutboxMetrics(new CollectorRegistry(), slotName: "it_slot"), new ReplicationProgress());
+        var none = await nonePublisher.PublishRecoveryBatchAsync(
+            [CreateMessage(14, DateTime.UtcNow, headers: "not-json")],
+            CancellationToken.None);
+        none.ShouldBe(0);
+        noneProducer.TransactionCalls.ShouldBeEmpty();
+        noneProducer.Produced.ShouldBeEmpty();
 
         // При fencing на CommitTransaction — LeadershipLostException, abort, 0 sent и 0 утёкших pending_events
         var fencedProducer = new FakeProducer
@@ -306,7 +330,8 @@ public sealed class PartitionRecoveryAndMaintenanceTests
         IProducer<byte[], byte[]> producer,
         OutboxMetrics metrics,
         ReplicationProgress progress,
-        int retryDelaySeconds = 1)
+        int retryDelaySeconds = 1,
+        ILogger<MalformedMessageHandler>? malformedLogger = null)
     {
         var processorOptions = Options.Create(new ProcessorOptions
         {
@@ -326,6 +351,7 @@ public sealed class PartitionRecoveryAndMaintenanceTests
                 Options.Create(new ReplicationOptions { SlotName = "it_slot" }),
                 TimeProvider.System,
                 NullLogger<CheckpointStore>.Instance),
+            new MalformedMessageHandler(metrics, malformedLogger ?? NullLogger<MalformedMessageHandler>.Instance),
             NullLogger<OutboxPublisher>.Instance);
     }
 

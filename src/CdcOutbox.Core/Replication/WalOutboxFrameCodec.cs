@@ -117,6 +117,7 @@ public static class WalOutboxFrameCodec
 
     /// <summary>
     /// Декодировать бинарный кадр OBX и добавить сообщения в целевой список.
+    /// Декодирование атомарно: при ошибке формата целевой список остаётся прежним.
     /// </summary>
     /// <param name="frame">Содержимое LogicalDecodingMessage.Data.</param>
     /// <param name="destination">Список для добавления декодированных сообщений.</param>
@@ -124,6 +125,21 @@ public static class WalOutboxFrameCodec
     public static int Decode(ReadOnlySpan<byte> frame, List<OutboxMessage> destination)
     {
         ArgumentNullException.ThrowIfNull(destination);
+        var firstAdded = destination.Count;
+        try
+        {
+            return DecodeCore(frame, destination);
+        }
+        catch
+        {
+            // кадр атомарен: частично декодированные сообщения не попадают в целевой список
+            destination.RemoveRange(firstAdded, destination.Count - firstAdded);
+            throw;
+        }
+    }
+
+    private static int DecodeCore(ReadOnlySpan<byte> frame, List<OutboxMessage> destination)
+    {
         if (frame.Length < HeaderBytes)
         {
             throw new FormatException(

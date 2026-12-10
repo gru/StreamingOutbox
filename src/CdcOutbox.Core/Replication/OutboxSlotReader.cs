@@ -26,6 +26,7 @@ public sealed class OutboxSlotReader(
     ReplicationProgress progress,
     TimeProvider timeProvider,
     OutboxMetrics metrics,
+    MalformedMessageHandler malformed,
     ILogger<OutboxSlotReader> logger) : IOutboxSlotReader
 {
     private readonly string _connectionString = postgresOptions.Value.ConnectionString;
@@ -79,6 +80,7 @@ public sealed class OutboxSlotReader(
         var flushing = FlushCheckpointAsync(connection, flushCts.Token);
 
         var transactionMessages = new List<OutboxMessage>();
+        var skippedFrames = 0;
         var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var stopRegistration = cancellationToken.Register(
             static state => ((TaskCompletionSource)state!).TrySetResult(),
@@ -126,14 +128,19 @@ public sealed class OutboxSlotReader(
                 switch (message)
                 {
                     case LogicalDecodingMessage logical:
-                        await TryReadLogicalMessageAsync(logical, transactionMessages, cancellationToken);
+                        if (await ReadLogicalMessageAsync(logical, transactionMessages, cancellationToken))
+                        {
+                            skippedFrames++;
+                        }
+
                         break;
                     case BeginMessage:
                         // новая транзакция: её сообщения буферизуются до Commit
                         transactionMessages.Clear();
+                        skippedFrames = 0;
                         break;
                     case CommitMessage commit:
-                        await HandleCommitAsync(commit, transactionMessages, output, cancellationToken);
+                        await HandleCommitAsync(commit, transactionMessages, skippedFrames, output, cancellationToken);
                         break;
                 }
             }
@@ -171,8 +178,6 @@ public sealed class OutboxSlotReader(
             new(ReadingIssueKind.Retryable, $"PostgreSQL отклонил сессию репликации (SQLSTATE {postgresException.SqlState}: {postgresException.MessageText})."),
         NpgsqlException or IOException =>
             new(ReadingIssueKind.Retryable, "Сетевая ошибка или недоступность PostgreSQL — повторное подключение после паузы."),
-        FormatException or InvalidOperationException =>
-            new(ReadingIssueKind.Retryable, "Ошибка декодирования кадра логических WAL-сообщений — битый кадр OBX; сообщение будет перечитано с той же позиции."),
         _ => new(ReadingIssueKind.Retryable, "Неожиданная ошибка чтения слота."),
     };
 
@@ -185,9 +190,17 @@ public sealed class OutboxSlotReader(
     private async Task HandleCommitAsync(
         CommitMessage commit,
         List<OutboxMessage> transactionMessages,
+        int skippedFrames,
         ChannelWriter<OutboxMessage> output,
         CancellationToken cancellationToken)
     {
+        var positionMarker = transactionMessages.Count == 0 && skippedFrames > 0;
+        if (positionMarker)
+        {
+            // транзакция только из пропущенных кадров: позицию двигает маркер
+            transactionMessages.Add(OutboxMessage.CreatePositionMarker());
+        }
+
         if (transactionMessages.Count > 0)
         {
             // LSN конца транзакции известен только в Commit — штамп последнему сообщению
@@ -198,7 +211,7 @@ public sealed class OutboxSlotReader(
             foreach (var buffered in transactionMessages)
             {
                 await output.WriteAsync(buffered, cancellationToken);
-                if (buffered.IsHeartbeat)
+                if (buffered.CarriesPositionOnly)
                 {
                     continue;
                 }
@@ -207,16 +220,24 @@ public sealed class OutboxSlotReader(
                 events++;
             }
 
-            if (events == 0)
-            {
-                logger.LogDebug("Транзакция {CommitLsn}: heartbeat.", commit.TransactionEndLsn);
-            }
-            else
+            if (events > 0)
             {
                 logger.LogInformation(
                     "Транзакция {CommitLsn}: декодировано {MessageCount} outbox-сообщений.",
                     commit.TransactionEndLsn,
                     events);
+            }
+            else if (transactionMessages.Any(buffered => buffered.IsHeartbeat))
+            {
+                logger.LogDebug("Транзакция {CommitLsn}: heartbeat.", commit.TransactionEndLsn);
+            }
+
+            if (positionMarker)
+            {
+                logger.LogDebug(
+                    "Транзакция {CommitLsn}: маркер позиции — пропущено кадров {SkippedFrames}.",
+                    commit.TransactionEndLsn,
+                    skippedFrames);
             }
 
             transactionMessages.Clear();
@@ -339,7 +360,8 @@ public sealed class OutboxSlotReader(
         }
     }
 
-    private async Task TryReadLogicalMessageAsync(
+    // возвращает true, когда кадр outbox пропущен из-за ошибки формата
+    private async Task<bool> ReadLogicalMessageAsync(
         LogicalDecodingMessage logical,
         List<OutboxMessage> transactionMessages,
         CancellationToken cancellationToken)
@@ -355,11 +377,11 @@ public sealed class OutboxSlotReader(
         {
             if (shouldDecode)
             {
-                WalOutboxFrameCodec.Decode(ReadOnlySpan<byte>.Empty, transactionMessages);
+                return !TryDecodeFrame(ReadOnlySpan<byte>.Empty, transactionMessages, logical);
             }
 
             AddHeartbeat(isHeartbeat, transactionMessages);
-            return;
+            return false;
         }
 
         var buffer = ArrayPool<byte>.Shared.Rent(length);
@@ -370,14 +392,33 @@ public sealed class OutboxSlotReader(
 
             if (shouldDecode)
             {
-                WalOutboxFrameCodec.Decode(memory.Span, transactionMessages);
+                return !TryDecodeFrame(memory.Span, transactionMessages, logical);
             }
 
             AddHeartbeat(isHeartbeat, transactionMessages);
+            return false;
         }
         finally
         {
             ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    // кадр с ошибкой формата пропускается
+    private bool TryDecodeFrame(ReadOnlySpan<byte> frame, List<OutboxMessage> transactionMessages, LogicalDecodingMessage logical)
+    {
+        try
+        {
+            WalOutboxFrameCodec.Decode(frame, transactionMessages);
+            return true;
+        }
+        catch (FormatException exception)
+        {
+            malformed.Skip(
+                MalformedMessageKind.Frame,
+                exception,
+                $"кадр OBX в позиции {LsnText.Format((ulong)logical.WalStart)}, байт {frame.Length}");
+            return false;
         }
     }
 

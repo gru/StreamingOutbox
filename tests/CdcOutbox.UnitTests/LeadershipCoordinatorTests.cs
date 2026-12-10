@@ -362,6 +362,7 @@ public sealed class LeadershipCoordinatorTests
                 Metrics,
                 sp.GetRequiredService<ReplicationProgress>(),
                 sp.GetRequiredService<CheckpointStore>(),
+                new MalformedMessageHandler(Metrics, NullLogger<MalformedMessageHandler>.Instance),
                 NullLogger<OutboxPublisher>.Instance));
             services.AddScoped(sp => new OutboxPartitionMaintenanceWorker(
                 registryClient,

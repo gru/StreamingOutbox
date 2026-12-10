@@ -61,6 +61,7 @@ public sealed class GracefulStopTests(IntegrationFixture fixture)
             metrics,
             progress,
             checkpointStore,
+            fixture.CreateMalformedMessageHandler(metrics),
             NullLogger<OutboxPublisher>.Instance);
 
         using var readingCts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
@@ -261,7 +262,15 @@ public sealed class GracefulStopTests(IntegrationFixture fixture)
         ReplicationProgress progress,
         CheckpointStore checkpointStore,
         ILogger<OutboxPublisher> logger) =>
-        new(producer, processorOptions, TimeProvider.System, metrics, progress, checkpointStore, logger);
+        new(
+            producer,
+            processorOptions,
+            TimeProvider.System,
+            metrics,
+            progress,
+            checkpointStore,
+            new MalformedMessageHandler(metrics, NullLogger<MalformedMessageHandler>.Instance),
+            logger);
 
     private static OutboxMessage RoutedMessage(string topic, long id, int partition, int bodyBytes) =>
         new()

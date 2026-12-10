@@ -172,7 +172,7 @@ WHERE sealed_lsn IS NULL OR sealed_timeline <> tl OR sealed_lsn > checkpoint.Lsn
 WHERE created_at >= $1 AND (created_at, id) > ($1, $2)
 Курсор БД закрывается до коммита каждой пачки в Kafka"]
     R6["6. Каждую пачку отправить в Kafka (acks=all)
-BeginTransaction под fencing-хендлером; битые/null headers -> StartupCheckException"]
+BeginTransaction под fencing-хендлером; битые headers -> пропуск (ERROR + outbox_skipped_messages_total)"]
     R7["7. На закреплённом соединении проверить primary, !IsInvalidated и confirmed_flush <= LSN_A,
 записать CheckpointState(LSN_A, systemId, timeline) в cdc-checkpoints"]
     R8["8. Освободить advisory lock и перейти на штатный WAL-стрим с LSN_A
@@ -192,7 +192,7 @@ BeginTransaction под fencing-хендлером; битые/null headers -> S
 
 - **Нет эвристики по часам:** нижняя граница читается строго по `outbox.partition_registry` (`sealed_lsn IS NULL OR sealed_lsn > checkpoint.Lsn`). Даже транзакция длительностью 20 минут, записанная с более ранним `created_at` внутри незапечатанной (или запечатанной после `checkpoint.Lsn`) партиции, гарантированно попадёт в выборку.
 - **Нет дыры между таблицей и WAL:** снапшот `REPEATABLE READ` (`LSN_B`) открывается строго **после** создания нового слота (`LSN_A`). Любая транзакция, закоммитившаяся до `LSN_A`, видна в снапшоте; любая транзакция после `LSN_A` придёт из нового WAL-слота.
-- **Нет 30-секундного таймаута курсора и бесконечных дублей:** keyset-пагинация закрывает `NpgsqlDataReader` перед коммитом каждой пачки в Kafka (оставаясь внутри одного `REPEATABLE READ` снапшота), а битые `headers` выявляются до `BeginTransaction` с терминальным `StartupCheckException`.
+- **Нет 30-секундного таймаута курсора и бесконечных дублей:** keyset-пагинация закрывает `NpgsqlDataReader` перед коммитом каждой пачки в Kafka (оставаясь внутри одного `REPEATABLE READ` снапшота), а сообщения с некорректными `headers` пропускаются до `BeginTransaction` (ERROR-лог и `outbox_skipped_messages_total{reason="headers"}`), не прерывая восстановления.
 - **Безопасность при падении прямо посреди восстановления (включая PITR с `C > A` и пустой `cdc-checkpoints`):**
   - перед операциями со слотом всегда фиксируется маркер `0/1` в `cdc-checkpoints` (предыдущий checkpoint `previousState` хранится в памяти только для вычисления нижней границы `min(hour_start)`) — если под упадёт посреди дочитки, следующий лидер увидит `confirmed_flush (LSN_A) > 0/1` и гарантированно доведёт восстановление до конца, даже если после PITR старый checkpoint `C` был выше `LSN_A`;
   - `OutboxPartitionMaintenanceWorker` запускается **только после** успешного `OutboxStartupChecks`, поэтому во время восстановления ни одна партиция не может быть удалена.
