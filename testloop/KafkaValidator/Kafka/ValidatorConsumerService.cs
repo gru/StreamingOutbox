@@ -44,7 +44,7 @@ public sealed class ValidatorConsumerService(
                         try
                         {
                             var result = consumer.Consume(stoppingToken);
-                            handler.Handle(result.Message.Value);
+                            handler.Handle(result);
                         }
                         catch (ConsumeException exception)
                         {
