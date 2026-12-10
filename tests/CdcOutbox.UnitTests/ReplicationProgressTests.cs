@@ -71,4 +71,17 @@ public sealed class ReplicationProgressTests
 
         (await waiting).ShouldBeTrue();
     }
+
+    [Fact]
+    public void Identity_IsNullUntilSet_ThenReturnsWholeValue()
+    {
+        var progress = new ReplicationProgress();
+        progress.Identity.ShouldBeNull();
+
+        var identity = new ClusterIdentity(741852963L, 1);
+        progress.SetIdentity(identity);
+
+        progress.Identity.ShouldBe(identity);
+        progress.Identity.ShouldBe(new ClusterIdentity(741852963L, 1));
+    }
 }

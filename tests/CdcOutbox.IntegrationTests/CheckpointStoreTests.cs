@@ -12,6 +12,9 @@ namespace CdcOutbox.IntegrationTests;
 [Collection("integration")]
 public sealed class CheckpointStoreTests(IntegrationFixture fixture)
 {
+    private const long SystemIdentifier = 741852963L;
+    private const int Timeline = 1;
+
     [Fact]
     public async Task Save_ThenReadLatest_ReturnsLatestBySlotKey()
     {
@@ -19,11 +22,11 @@ public sealed class CheckpointStoreTests(IntegrationFixture fixture)
         await fixture.CreateTopicAsync(topicName);
         var store = CreateStore(topicName, "it_slot");
 
-        await store.SaveTransactionAsync(0x123, CancellationToken.None);
-        store.ReadLatest(CancellationToken.None).ShouldBe(0x123UL);
+        await store.SaveTransactionAsync(State(0x123), CancellationToken.None);
+        store.ReadLatest(CancellationToken.None).ShouldBe(State(0x123));
 
-        await store.SaveTransactionAsync(0x456, CancellationToken.None);
-        store.ReadLatest(CancellationToken.None).ShouldBe(0x456UL);
+        await store.SaveTransactionAsync(State(0x456), CancellationToken.None);
+        store.ReadLatest(CancellationToken.None).ShouldBe(State(0x456));
     }
 
     [Fact]
@@ -42,11 +45,11 @@ public sealed class CheckpointStoreTests(IntegrationFixture fixture)
         var topicName = IntegrationFixture.NewName();
         await fixture.CreateTopicAsync(topicName);
         var store = CreateStore(topicName, "it_slot");
-        await store.SaveTransactionAsync(0x100, CancellationToken.None);
+        await store.SaveTransactionAsync(State(0x100), CancellationToken.None);
 
-        await ProduceRawAsync(topicName, "other_slot", "{\"slotName\":\"other_slot\",\"lsn\":\"0/999\"}");
+        await ProduceRawAsync(topicName, "other_slot", RecordJson("other_slot", "0/999"));
 
-        store.ReadLatest(CancellationToken.None).ShouldBe(0x100UL);
+        store.ReadLatest(CancellationToken.None).ShouldBe(State(0x100));
     }
 
     [Fact]
@@ -85,14 +88,14 @@ public sealed class CheckpointStoreTests(IntegrationFixture fixture)
             new Message<byte[], byte[]>
             {
                 Key = Encoding.UTF8.GetBytes("it_slot"),
-                Value = Encoding.UTF8.GetBytes("{\"slotName\":\"it_slot\",\"lsn\":\"0/9999\"}"),
+                Value = Encoding.UTF8.GetBytes(RecordJson("it_slot", "0/9999")),
             },
             CancellationToken.None);
         fenced.AbortTransaction(TimeSpan.FromSeconds(30));
 
-        await store.SaveTransactionAsync(0x200, CancellationToken.None);
+        await store.SaveTransactionAsync(State(0x200), CancellationToken.None);
 
-        store.ReadLatest(CancellationToken.None).ShouldBe(0x200UL);
+        store.ReadLatest(CancellationToken.None).ShouldBe(State(0x200));
     }
 
     [Fact]
@@ -110,15 +113,22 @@ public sealed class CheckpointStoreTests(IntegrationFixture fixture)
         var storeA = CreateStore(topicName, slotA, producerA);
         var storeB = CreateStore(topicName, slotB, producerB);
 
-        await storeA.SaveTransactionAsync(0x111, CancellationToken.None);
-        await storeB.SaveTransactionAsync(0x222, CancellationToken.None);
-        await storeA.SaveTransactionAsync(0x333, CancellationToken.None);
+        await storeA.SaveTransactionAsync(State(0x111), CancellationToken.None);
+        await storeB.SaveTransactionAsync(State(0x222), CancellationToken.None);
+        await storeA.SaveTransactionAsync(State(0x333), CancellationToken.None);
 
         // записи обоих слотов живут в партиции 0 под своими ключами: ReadLatest
         // каждого слота видит только свой последний checkpoint
-        storeA.ReadLatest(CancellationToken.None).ShouldBe(0x333UL);
-        storeB.ReadLatest(CancellationToken.None).ShouldBe(0x222UL);
+        storeA.ReadLatest(CancellationToken.None).ShouldBe(State(0x333));
+        storeB.ReadLatest(CancellationToken.None).ShouldBe(State(0x222));
     }
+
+    private static CheckpointState State(ulong lsn) => new(lsn, SystemIdentifier, Timeline);
+
+    // полная запись checkpoint в wire-формате — без ручной сборки через кодировщик стора
+    private static string RecordJson(string slotName, string lsn) =>
+        $"{{\"slotName\":\"{slotName}\",\"lsn\":\"{lsn}\",\"savedAtUtc\":\"2026-11-01T07:30:00Z\"," +
+        $"\"systemIdentifier\":{SystemIdentifier},\"timeline\":{Timeline}}}";
 
     private CheckpointStore CreateStore(string topicName, string slotName) =>
         CreateStore(topicName, slotName, fixture.TransactionalProducer);

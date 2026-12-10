@@ -40,7 +40,7 @@ public sealed class GracefulStopTests(IntegrationFixture fixture)
 
         var registry = new CollectorRegistry();
         var metrics = new OutboxMetrics(registry, slotName);
-        var progress = new ReplicationProgress();
+        var progress = await fixture.CreateReplicationProgressAsync();
         // каденция заведомо не срабатывает за тест: checkpoint первого батча —
         // немедленное первое сохранение, второго — только финальное при остановке
         var processorOptions = Options.Create(new ProcessorOptions
@@ -97,12 +97,12 @@ public sealed class GracefulStopTests(IntegrationFixture fixture)
 
         var finalCheckpoint = checkpointStore.ReadLatest(CancellationToken.None);
         finalCheckpoint.ShouldNotBeNull();
-        finalCheckpoint.Value.ShouldBeGreaterThan(firstCheckpoint.Value);
+        finalCheckpoint.Lsn.ShouldBeGreaterThan(firstCheckpoint.Value);
 
         var confirmed = await Wait.UntilAsync(async () =>
         {
             var state = (await fixture.GetSlotsAsync(slotName)).Single();
-            return LsnText.TryParse(state.ConfirmedFlushLsn) is { } lsn && lsn >= finalCheckpoint;
+            return LsnText.TryParse(state.ConfirmedFlushLsn) is { } lsn && lsn >= finalCheckpoint.Lsn;
         }, TimeSpan.FromSeconds(30));
         confirmed.ShouldBeTrue();
     }
@@ -129,7 +129,7 @@ public sealed class GracefulStopTests(IntegrationFixture fixture)
 
         var registry = new CollectorRegistry();
         var metrics = new OutboxMetrics(registry, slotName);
-        var progress = new ReplicationProgress();
+        var progress = await fixture.CreateReplicationProgressAsync();
         var logger = new RecordingLogger<OutboxPublisher>();
         var checkpointStore = fixture.CreateCheckpointStore(slotName, checkpointTopic);
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
@@ -171,15 +171,15 @@ public sealed class GracefulStopTests(IntegrationFixture fixture)
 
         var finalCheckpoint = checkpointStore.ReadLatest(CancellationToken.None);
         finalCheckpoint.ShouldNotBeNull();
-        finalCheckpoint.Value.ShouldBe(progress.DeliveredPosition);
-        finalCheckpoint.Value.ShouldBeGreaterThan(firstMessageLsn);
-        finalCheckpoint.Value.ShouldBeLessThan(poisonMessageLsn);
+        finalCheckpoint.Lsn.ShouldBe(progress.DeliveredPosition);
+        finalCheckpoint.Lsn.ShouldBeGreaterThan(firstMessageLsn);
+        finalCheckpoint.Lsn.ShouldBeLessThan(poisonMessageLsn);
 
         var confirmed = await Wait.UntilAsync(async () =>
         {
             var state = (await fixture.GetSlotsAsync(slotName)).Single();
             return LsnText.TryParse(state.ConfirmedFlushLsn) is { } lsn
-                && lsn >= finalCheckpoint.Value
+                && lsn >= finalCheckpoint.Lsn
                 && lsn < poisonMessageLsn;
         }, TimeSpan.FromSeconds(30));
         confirmed.ShouldBeTrue();
@@ -208,7 +208,7 @@ public sealed class GracefulStopTests(IntegrationFixture fixture)
 
         var restartRegistry = new CollectorRegistry();
         var restartMetrics = new OutboxMetrics(restartRegistry, slotName);
-        var restartProgress = new ReplicationProgress();
+        var restartProgress = await fixture.CreateReplicationProgressAsync();
         var restartOptions = CreateProcessorOptions(retryDelaySeconds: 1);
         var restartStore = new CheckpointStore(
             healedProducer,

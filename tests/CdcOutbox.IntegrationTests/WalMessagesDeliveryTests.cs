@@ -125,7 +125,7 @@ public sealed class WalMessagesDeliveryTests(IntegrationFixture fixture)
         // 3. Читаем слот от имени sys_replication и доставляем в Kafka
         var registry = new CollectorRegistry();
         var metrics = new OutboxMetrics(registry, slotName);
-        var progress = new ReplicationProgress();
+        var progress = await fixture.CreateReplicationProgressAsync();
         var processorOptions = Options.Create(new ProcessorOptions { CheckpointIntervalSeconds = 1, HeartbeatIntervalSeconds = 3600 });
         var reader = new OutboxSlotReader(
             replPostgresOptions,
@@ -215,7 +215,7 @@ public sealed class WalMessagesDeliveryTests(IntegrationFixture fixture)
         // и чтение, и отправка heartbeat — от роли без прав сверх REPLICATION и CONNECT
         var registry = new CollectorRegistry();
         var metrics = new OutboxMetrics(registry, slotName);
-        var progress = new ReplicationProgress();
+        var progress = await fixture.CreateReplicationProgressAsync();
         var emitterLogger = new RecordingLogger<OutboxHeartbeatEmitter>();
         var storageOptions = Options.Create(new OutboxStorageOptions { WalMessagePrefix = IntegrationFixture.NewName() });
         var reader = new OutboxSlotReader(

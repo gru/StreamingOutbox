@@ -91,17 +91,15 @@ public sealed class OutboxPartitionMaintenanceWorker(
             }
 
             var checkpointLsn = progress.ConfirmedCheckpointForMaintenance;
-            if (checkpointLsn > 0UL &&
-                progress.SystemIdentifier is { } expectedSystemIdentifier &&
-                progress.Timeline is { } expectedTimeline)
+            if (checkpointLsn > 0UL && progress.Identity is { } identity)
             {
                 var totalDropped = 0;
                 for (var attempt = 0; attempt < MaxDropsPerCycle; attempt++)
                 {
                     var dropped = await registryClient.DropDeliveredPartitionsAsync(
                         checkpointLsn,
-                        expectedSystemIdentifier,
-                        expectedTimeline,
+                        identity.SystemIdentifier,
+                        identity.Timeline,
                         _options.RetentionHours,
                         cancellationToken);
                     if (dropped <= 0)
@@ -123,7 +121,7 @@ public sealed class OutboxPartitionMaintenanceWorker(
             }
             else
             {
-                logger.LogDebug("Удаление страховочных партиций отложено: ещё нет подтверждённого checkpoint, system_identifier или timeline.");
+                logger.LogDebug("Удаление страховочных партиций отложено: ещё нет подтверждённого checkpoint или идентичности кластера.");
             }
 
             var sealedCount = await registryClient.SealClosedPartitionsAsync(_options.SealGraceMinutes, cancellationToken);

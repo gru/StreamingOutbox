@@ -395,9 +395,7 @@ public sealed class OutboxPublisher(
             if (allDelivered && deliveredLsn is { } watermark
                 && CheckpointDue() && watermark > progress.CheckpointedPosition)
             {
-                await checkpointStore.ProduceInTransactionAsync(
-                    new CheckpointState(watermark, progress.SystemIdentifier, progress.Timeline),
-                    cancellationToken);
+                await checkpointStore.ProduceInTransactionAsync(CreateCheckpointState(watermark), cancellationToken);
                 checkpointPlanned = true;
             }
 
@@ -486,12 +484,26 @@ public sealed class OutboxPublisher(
     }
 
     /// <summary>
+    /// Состояние checkpoint для позиции по идентичности кластера текущего срока лидерства.
+    /// </summary>
+    private CheckpointState CreateCheckpointState(ulong lsn)
+    {
+        if (progress.Identity is not { } identity)
+        {
+            throw new InvalidOperationException(
+                "Идентификатор кластера PostgreSQL срока лидерства не установлен — checkpoint без system_identifier и timeline невозможен.");
+        }
+
+        return new CheckpointState(lsn, identity.SystemIdentifier, identity.Timeline);
+    }
+
+    /// <summary>
     /// Сохранить несохранённый прогресс при простое потока.
     /// </summary>
     private async Task SaveIdleCheckpointAsync(RetryBackoff checkpointBackoff, CancellationToken cancellationToken)
     {
         var target = progress.DeliveredPosition;
-        var state = new CheckpointState(target, progress.SystemIdentifier, progress.Timeline);
+        var state = CreateCheckpointState(target);
         try
         {
             await checkpointStore.SaveTransactionAsync(state, cancellationToken);
@@ -544,10 +556,9 @@ public sealed class OutboxPublisher(
         }
 
         var target = progress.DeliveredPosition;
-        var state = new CheckpointState(target, progress.SystemIdentifier, progress.Timeline);
         try
         {
-            await checkpointStore.SaveTransactionAsync(state, CancellationToken.None);
+            await checkpointStore.SaveTransactionAsync(CreateCheckpointState(target), CancellationToken.None);
             progress.MarkCheckpointed(target, timeProvider.GetUtcNow().UtcDateTime);
             metrics.RegisterCheckpointSaved();
         }

@@ -252,7 +252,7 @@ public sealed class PartitionBackupAndRecoveryTests(IntegrationFixture fixture)
 
             await RunProcessorUntilDeliveredAsync(phase1, slotName, expectedCount: 5);
 
-            var stateAfterPhase1 = phase1.CheckpointStore.ReadLatestState(CancellationToken.None);
+            var stateAfterPhase1 = phase1.CheckpointStore.ReadLatest(CancellationToken.None);
             stateAfterPhase1.ShouldNotBeNull();
             stateAfterPhase1.Lsn.ShouldBeGreaterThan(0UL);
             stateAfterPhase1.SystemIdentifier.ShouldBe(currentSysId);
@@ -321,7 +321,7 @@ public sealed class PartitionBackupAndRecoveryTests(IntegrationFixture fixture)
             recoveredMetric.ShouldNotBeNull();
             recoveredMetric.Value.ShouldBeGreaterThanOrEqualTo(8);
 
-            var stateAfterRecovery = phase3.CheckpointStore.ReadLatestState(CancellationToken.None);
+            var stateAfterRecovery = phase3.CheckpointStore.ReadLatest(CancellationToken.None);
             stateAfterRecovery.ShouldNotBeNull();
             stateAfterRecovery.SystemIdentifier.ShouldBe(currentSysId);
             stateAfterRecovery.Timeline.ShouldBe(currentTimeline);
@@ -414,7 +414,7 @@ public sealed class PartitionBackupAndRecoveryTests(IntegrationFixture fixture)
         {
             await coldTerm.StartupChecks.RunAllAsync(CancellationToken.None);
 
-            var state = coldTerm.CheckpointStore.ReadLatestState(CancellationToken.None);
+            var state = coldTerm.CheckpointStore.ReadLatest(CancellationToken.None);
             state.ShouldNotBeNull();
             state.Lsn.ShouldBeGreaterThan(0UL);
 
@@ -508,7 +508,7 @@ public sealed class PartitionBackupAndRecoveryTests(IntegrationFixture fixture)
                 createdSlotLsn.ShouldNotBeNull();
                 createdSlotLsn.Value.ShouldBeLessThan(highPrePitrCheckpoint);
 
-                var midCrashState = interruptedTerm.CheckpointStore.ReadLatestState(CancellationToken.None);
+                var midCrashState = interruptedTerm.CheckpointStore.ReadLatest(CancellationToken.None);
                 midCrashState.ShouldNotBeNull();
                 midCrashState.Lsn.ShouldBe(1UL);
                 midCrashState.SystemIdentifier.ShouldBe(currentSysId);
@@ -605,19 +605,17 @@ public sealed class PartitionBackupAndRecoveryTests(IntegrationFixture fixture)
 
                 // По контракту AGENTS.md WAL-only режим (Partitions:Enabled=false) согласует перенесённый слот без StartupCheckException
                 await walOnlyTerm.StartupChecks.RunAllAsync(CancellationToken.None);
-                walOnlyTerm.Progress.SystemIdentifier.ShouldBe(currentSysId);
-                walOnlyTerm.Progress.Timeline.ShouldBe(currentTimeline);
+                walOnlyTerm.Progress.Identity.ShouldBe(new ClusterIdentity(currentSysId, currentTimeline));
 
                 // 2. Живая проверка IDENTIFY_SYSTEM на LogicalReplicationConnection:
                 //    при несовпадении system_identifier ИЛИ timeline OutboxSlotReader немедленно сигнализирует SlotRecoveryRequiredException
-                walOnlyTerm.Progress.SetSystemIdentifier(currentSysId + 99999L);
+                walOnlyTerm.Progress.SetIdentity(new ClusterIdentity(currentSysId + 99999L, currentTimeline));
                 using var cts1 = new CancellationTokenSource(TimeSpan.FromSeconds(15));
                 var switchFailure = await Should.ThrowAsync<SlotRecoveryRequiredException>(
                     () => walOnlyTerm.Processor.RunAsync(cts1.Token));
                 switchFailure.Message.ShouldContain("system_identifier");
 
-                walOnlyTerm.Progress.SetSystemIdentifier(currentSysId);
-                walOnlyTerm.Progress.SetTimeline(currentTimeline + 1);
+                walOnlyTerm.Progress.SetIdentity(new ClusterIdentity(currentSysId, currentTimeline + 1));
                 using var cts2 = new CancellationTokenSource(TimeSpan.FromSeconds(15));
                 var timelineFailure = await Should.ThrowAsync<SlotRecoveryRequiredException>(
                     () => walOnlyTerm.Processor.RunAsync(cts2.Token));

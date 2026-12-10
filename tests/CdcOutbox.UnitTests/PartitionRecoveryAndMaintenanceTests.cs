@@ -53,18 +53,6 @@ public sealed class PartitionRecoveryAndMaintenanceTests
     }
 
     [Fact]
-    public void FindRecoveryReason_LegacyCheckpointWithoutSystemIdentifier_HealthySlot_DoesNotTriggerRecovery()
-    {
-        var slot = new SlotCatalogEntry("pgoutput", true, WalStatus: "reserved");
-        var legacyState = new CheckpointState(0x200UL, SystemIdentifier: null, Timeline: null);
-
-        OutboxStartupChecks.FindRecoveryReason(legacyState, slot, currentSystemIdentifier: 2222L, currentTimeline: 2, confirmedFlushDiffBytes: 0L)
-            .ShouldBeNull();
-        OutboxStartupChecks.FindRecoveryReason(legacyState, slot, currentSystemIdentifier: 2222L, currentTimeline: 2, confirmedFlushDiffBytes: -128L)
-            .ShouldBeNull();
-    }
-
-    [Fact]
     public void FindRecoveryReason_MissingSlotOrBehindSlotOrNullFlush_WithCheckpoint_TriggersRecovery()
     {
         var state = new CheckpointState(0x200UL, 1001L, 1);
@@ -99,10 +87,9 @@ public sealed class PartitionRecoveryAndMaintenanceTests
             SealResult = 1,
             DropSequence = new Queue<int>([1, 0, 1, 0]),
         };
-        var catalog = new FakeSlotCatalog(inRecovery: false, systemIdentifier: 777L);
+        var catalog = new FakeSlotCatalog(inRecovery: false);
         var progress = new ReplicationProgress();
-        progress.SetSystemIdentifier(777L);
-        progress.SetTimeline(2);
+        progress.SetIdentity(new ClusterIdentity(777L, 2));
         progress.SetInitialCheckpointedPosition(0x500UL);
 
         var prometheus = new CollectorRegistry();
@@ -163,7 +150,7 @@ public sealed class PartitionRecoveryAndMaintenanceTests
     }
 
     [Fact]
-    public async Task MaintenanceWorker_SkipsDropWhenNoCheckpointOrSystemIdentifierMissing()
+    public async Task MaintenanceWorker_SkipsDropWithoutCheckpointOrIdentity()
     {
         var registryClient = new RecordingPartitionRegistryClient
         {
@@ -171,7 +158,7 @@ public sealed class PartitionRecoveryAndMaintenanceTests
             SealResult = 1,
             DropSequence = new Queue<int>([1, 1, 1, 0]),
         };
-        var catalog = new FakeSlotCatalog(inRecovery: false, systemIdentifier: 999L);
+        var catalog = new FakeSlotCatalog(inRecovery: false);
         var progress = new ReplicationProgress();
         var metrics = new OutboxMetrics(new CollectorRegistry(), slotName: "it_slot");
 
@@ -184,20 +171,19 @@ public sealed class PartitionRecoveryAndMaintenanceTests
             metrics,
             NullLogger<OutboxPartitionMaintenanceWorker>.Instance);
 
-        // 1. Без checkpoint и без system_identifier — ensure и seal выполняются, drop пропускается
+        // 1. Без checkpoint и без идентичности кластера — ensure и seal выполняются, drop пропускается
         await worker.RunCycleAsync(CancellationToken.None);
         registryClient.EnsureCalls.ShouldBe(1);
         registryClient.SealCalls.ShouldBe(1);
         registryClient.DropCalls.ShouldBe(0);
 
-        // 2. Checkpoint и system_identifier есть, но timeline ещё не зафиксирован — drop пропускается
+        // 2. Checkpoint есть, идентичности кластера нет — drop пропускается
         progress.MarkCheckpointed(0x900UL, DateTime.UtcNow);
-        progress.SetSystemIdentifier(999L);
         await worker.RunCycleAsync(CancellationToken.None);
         registryClient.DropCalls.ShouldBe(0);
 
-        // 3. Все три значения заданы — drop выгребает все готовые партиции отдельными короткими вызовами до 0
-        progress.SetTimeline(3);
+        // 3. Checkpoint и идентичность заданы — drop выгребает все готовые партиции отдельными короткими вызовами до 0
+        progress.SetIdentity(new ClusterIdentity(999L, 3));
         await worker.RunCycleAsync(CancellationToken.None);
         registryClient.DropCalls.ShouldBe(4);
         registryClient.LastDropCheckpointLsn.ShouldBe(0x900UL);
@@ -214,7 +200,7 @@ public sealed class PartitionRecoveryAndMaintenanceTests
     public async Task MaintenanceWorker_StandbyOrSqlError_DoesNotThrow()
     {
         var registryClient = new RecordingPartitionRegistryClient { ThrowOnEnsure = new InvalidOperationException("transient") };
-        var catalog = new FakeSlotCatalog(inRecovery: true, systemIdentifier: 100L);
+        var catalog = new FakeSlotCatalog(inRecovery: true);
         var prometheus = new CollectorRegistry();
         var metrics = new OutboxMetrics(prometheus, slotName: "it_slot");
 
@@ -354,7 +340,7 @@ public sealed class PartitionRecoveryAndMaintenanceTests
             CreatedAt = createdAtUtc,
         };
 
-    private sealed class FakeSlotCatalog(bool inRecovery, long systemIdentifier) : IOutboxSlotCatalog
+    private sealed class FakeSlotCatalog(bool inRecovery) : IOutboxSlotCatalog
     {
         public bool InRecovery { get; set; } = inRecovery;
 
@@ -362,8 +348,6 @@ public sealed class PartitionRecoveryAndMaintenanceTests
             Task.FromResult<SlotCatalogEntry?>(new SlotCatalogEntry("pgoutput", true, "reserved"));
 
         public Task<bool> IsInRecoveryAsync(CancellationToken cancellationToken) => Task.FromResult(InRecovery);
-
-        public Task<long> GetSystemIdentifierAsync(CancellationToken cancellationToken) => Task.FromResult(systemIdentifier);
     }
 
     private sealed class RecordingPartitionRegistryClient : IPartitionRegistryClient

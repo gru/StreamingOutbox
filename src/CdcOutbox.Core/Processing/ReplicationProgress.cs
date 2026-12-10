@@ -12,10 +12,7 @@ public sealed class ReplicationProgress
     private long _checkpointedPosition;
     private long _initialCheckpointedPosition;
     private long _lastCheckpointUtcTicks;
-    private long _systemIdentifier;
-    private int _hasSystemIdentifier;
-    private int _timeline;
-    private int _hasTimeline;
+    private ClusterIdentity? _identity;
 
     /// <summary>
     /// Прочитанная позиция WAL.
@@ -50,20 +47,10 @@ public sealed class ReplicationProgress
             : null;
 
     /// <summary>
-    /// Идентификатор кластера PostgreSQL (<c>pg_control_system.system_identifier</c>) текущего срока лидерства.
+    /// Идентификатор кластера PostgreSQL и ветка WAL (timeline) primary текущего срока лидерства;
+    /// null, пока не установлена стартовыми проверками.
     /// </summary>
-    public long? SystemIdentifier =>
-        Volatile.Read(ref _hasSystemIdentifier) != 0
-            ? Interlocked.Read(ref _systemIdentifier)
-            : null;
-
-    /// <summary>
-    /// Идентификатор ветки WAL (timeline) primary PostgreSQL текущего срока лидерства.
-    /// </summary>
-    public int? Timeline =>
-        Volatile.Read(ref _hasTimeline) != 0
-            ? Volatile.Read(ref _timeline)
-            : null;
+    public ClusterIdentity? Identity => Volatile.Read(ref _identity);
 
     /// <summary>
     /// Зафиксировать прочитанную позицию WAL.
@@ -90,24 +77,10 @@ public sealed class ReplicationProgress
         MoveForward(ref _initialCheckpointedPosition, lsn);
 
     /// <summary>
-    /// Зафиксировать идентификатор кластера PostgreSQL для сохранения в checkpoint и сверки перед удалением партиций.
+    /// Зафиксировать идентификатор кластера PostgreSQL и ветку WAL (timeline) primary текущего срока лидерства.
     /// </summary>
-    /// <param name="systemIdentifier">Значение <c>pg_control_system.system_identifier</c>.</param>
-    public void SetSystemIdentifier(long systemIdentifier)
-    {
-        Interlocked.Exchange(ref _systemIdentifier, systemIdentifier);
-        Volatile.Write(ref _hasSystemIdentifier, 1);
-    }
-
-    /// <summary>
-    /// Зафиксировать WAL <c>timeline</c> primary PostgreSQL для сохранения в checkpoint и сверки перед удалением партиций.
-    /// </summary>
-    /// <param name="timeline">Идентификатор ветки WAL (timeline).</param>
-    public void SetTimeline(int timeline)
-    {
-        Volatile.Write(ref _timeline, timeline);
-        Volatile.Write(ref _hasTimeline, 1);
-    }
+    /// <param name="identity">Идентичность кластера.</param>
+    public void SetIdentity(ClusterIdentity identity) => Volatile.Write(ref _identity, identity);
 
     /// <summary>
     /// Зафиксировать подтверждённо сохранённый checkpoint.

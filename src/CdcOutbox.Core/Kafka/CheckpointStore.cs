@@ -34,7 +34,7 @@ public sealed class CheckpointStore(
     private readonly TimeSpan _pollTimeout = TimeSpan.FromSeconds(kafkaOptions.Value.CheckpointPollTimeoutSeconds);
 
     /// <summary>
-    /// Добавляет расширенную checkpoint-запись (LSN + system_identifier) в открытую транзакцию продюсера.
+    /// Добавляет checkpoint-запись в открытую транзакцию продюсера.
     /// </summary>
     /// <param name="state">Состояние контрольной точки.</param>
     /// <param name="cancellationToken">Токен остановки.</param>
@@ -58,15 +58,6 @@ public sealed class CheckpointStore(
 
     /// <summary>
     /// Сохраняет checkpoint отдельной транзакцией продюсера.
-    /// </summary>
-    /// <param name="lsn">Позиция слота.</param>
-    /// <param name="cancellationToken">Токен остановки.</param>
-    /// <returns>Задача сохранения.</returns>
-    public Task SaveTransactionAsync(ulong lsn, CancellationToken cancellationToken) =>
-        SaveTransactionAsync(new CheckpointState(lsn), cancellationToken);
-
-    /// <summary>
-    /// Сохраняет расширенный checkpoint отдельной транзакцией продюсера.
     /// </summary>
     /// <param name="state">Состояние контрольной точки.</param>
     /// <param name="cancellationToken">Токен остановки.</param>
@@ -93,19 +84,11 @@ public sealed class CheckpointStore(
     }
 
     /// <summary>
-    /// Возвращает последний сохранённый checkpoint слота (только LSN).
-    /// </summary>
-    /// <param name="cancellationToken">Токен остановки.</param>
-    /// <returns>Позиция последнего checkpoint; null, если сохранений не было.</returns>
-    public ulong? ReadLatest(CancellationToken cancellationToken) =>
-        ReadLatestState(cancellationToken)?.Lsn;
-
-    /// <summary>
-    /// Возвращает полное состояние последнего сохранённого checkpoint слота.
+    /// Возвращает состояние последнего сохранённого checkpoint слота.
     /// </summary>
     /// <param name="cancellationToken">Токен остановки.</param>
     /// <returns>Состояние контрольной точки; null, если сохранений не было.</returns>
-    public CheckpointState? ReadLatestState(CancellationToken cancellationToken)
+    public CheckpointState? ReadLatest(CancellationToken cancellationToken)
     {
         using var consumer = new ConsumerBuilder<byte[], byte[]>(
             OutboxProducerConfig.BuildCheckpointConsumerConfig(_kafka)).Build();
@@ -154,16 +137,13 @@ public sealed class CheckpointStore(
         }
 
         // cleanup.policy=compact оставляет для ключа последнюю запись — она и есть текущий checkpoint
-        return latest is null ? null : DecodeState(latest.Message.Value, latest.Offset.Value);
+        return latest is null ? null : DecodeValue(latest.Message.Value, latest.Offset.Value);
     }
 
     internal static byte[] EncodeValue(CheckpointRecord record) =>
         JsonSerializer.SerializeToUtf8Bytes(record, JsonOptions);
 
-    internal static ulong DecodeValue(byte[] value, long offset) =>
-        DecodeState(value, offset).Lsn;
-
-    internal static CheckpointState DecodeState(byte[] value, long offset)
+    internal static CheckpointState DecodeValue(byte[] value, long offset)
     {
         CheckpointRecord? record;
         try
@@ -183,7 +163,13 @@ public sealed class CheckpointStore(
                 $"Запись checkpoint (offset {offset}) не содержит корректный LSN: '{record?.Lsn ?? "<пусто>"}'.");
         }
 
-        return new CheckpointState(lsn, record?.SystemIdentifier, record?.Timeline);
+        if (record?.SystemIdentifier is not { } systemIdentifier || record?.Timeline is not { } timeline)
+        {
+            throw new StartupCheckException(
+                $"Запись checkpoint (offset {offset}) не содержит system_identifier и timeline: '{Encoding.UTF8.GetString(value)}'.");
+        }
+
+        return new CheckpointState(lsn, systemIdentifier, timeline);
     }
 
     private void TryAbort()
@@ -219,6 +205,6 @@ public sealed class CheckpointStore(
         string SlotName,
         string Lsn,
         DateTime SavedAtUtc,
-        long? SystemIdentifier = null,
-        int? Timeline = null);
+        long? SystemIdentifier,
+        int? Timeline);
 }

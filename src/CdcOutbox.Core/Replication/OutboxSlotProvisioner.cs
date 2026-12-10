@@ -103,14 +103,6 @@ public sealed class OutboxSlotProvisioner(
         return await IsInRecoveryAsync(connection, cancellationToken);
     }
 
-    /// <inheritdoc />
-    public async Task<long> GetSystemIdentifierAsync(CancellationToken cancellationToken)
-    {
-        await using var connection = new NpgsqlConnection(_noPoolConnectionString);
-        await connection.OpenAsync(cancellationToken);
-        return await ReadSystemIdentifierAsync(connection, cancellationToken);
-    }
-
     /// <summary>
     /// Возвращает пару (<c>system_identifier</c>, WAL <c>timeline</c>) текущего primary PostgreSQL.
     /// </summary>
@@ -410,18 +402,6 @@ public sealed class OutboxSlotProvisioner(
 
         var result = await command.ExecuteScalarAsync(cancellationToken);
         return result?.ToString() ?? string.Empty;
-    }
-
-    private static async Task<long> ReadSystemIdentifierAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
-    {
-        await using var command = new NpgsqlCommand("SELECT system_identifier FROM pg_catalog.pg_control_system()", connection);
-        var result = await command.ExecuteScalarAsync(cancellationToken);
-        if (result is null || result is DBNull)
-        {
-            throw new InvalidOperationException("PostgreSQL не вернул system_identifier из pg_control_system().");
-        }
-
-        return Convert.ToInt64(result);
     }
 
     private static async Task<(long SystemIdentifier, int Timeline)> ReadPrimaryIdentityAsync(

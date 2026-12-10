@@ -44,27 +44,26 @@ public sealed class OutboxSlotReader(
 
         // Проверяем system_identifier и WAL timeline прямо на соединении репликации (IDENTIFY_SYSTEM) до StartReplication:
         // при переключении маршрута на другой кластер или смене ветки WAL (нестрогий failover/PITR) перезапускаем срок.
-        if (progress.SystemIdentifier is not null || progress.Timeline is not null)
+        if (progress.Identity is { } expected)
         {
             var identity = await connection.IdentifySystem(cancellationToken);
-            if (progress.SystemIdentifier is { } expectedSystemIdentifier &&
-                ulong.TryParse(identity.SystemId, NumberStyles.None, CultureInfo.InvariantCulture, out var rawSystemId))
+            if (ulong.TryParse(identity.SystemId, NumberStyles.None, CultureInfo.InvariantCulture, out var rawSystemId))
             {
                 var liveSystemIdentifier = unchecked((long)rawSystemId);
-                if (liveSystemIdentifier != expectedSystemIdentifier)
+                if (liveSystemIdentifier != expected.SystemIdentifier)
                 {
                     throw new SlotRecoveryRequiredException(
                         $"Сменился system_identifier кластера на соединении репликации " +
-                        $"(ожидалось {expectedSystemIdentifier}, фактически {liveSystemIdentifier}) — требуется перезапуск срока.");
+                        $"(ожидалось {expected.SystemIdentifier}, фактически {liveSystemIdentifier}) — требуется перезапуск срока.");
                 }
             }
 
             var liveTimeline = unchecked((int)identity.Timeline);
-            if (progress.Timeline is { } expectedTimeline && liveTimeline != expectedTimeline)
+            if (liveTimeline != expected.Timeline)
             {
                 throw new SlotRecoveryRequiredException(
                     $"Сменился WAL timeline на соединении репликации " +
-                    $"(ожидалось {expectedTimeline}, фактически {liveTimeline}) — требуется перезапуск срока.");
+                    $"(ожидалось {expected.Timeline}, фактически {liveTimeline}) — требуется перезапуск срока.");
             }
         }
 

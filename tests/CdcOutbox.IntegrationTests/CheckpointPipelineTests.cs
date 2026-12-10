@@ -3,7 +3,6 @@ using CdcOutbox.Core;
 using CdcOutbox.Core.Configuration;
 using CdcOutbox.Core.Kafka;
 using CdcOutbox.Core.Metrics;
-using CdcOutbox.Core.Processing;
 using CdcOutbox.Core.Replication;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -31,7 +30,7 @@ public sealed class CheckpointPipelineTests(IntegrationFixture fixture)
 
         var registry = new CollectorRegistry();
         var metrics = new OutboxMetrics(registry, slotName);
-        var progress = new ReplicationProgress();
+        var progress = await fixture.CreateReplicationProgressAsync();
         var processorOptions = Options.Create(new ProcessorOptions
         {
             CheckpointIntervalSeconds = 1,

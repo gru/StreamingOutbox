@@ -131,6 +131,19 @@ public sealed class IntegrationFixture : IDisposable
         return lsn.Single();
     }
 
+    // идентичность кластера primary читается с сервера: ридер сверяет её с IDENTIFY_SYSTEM
+    public async Task<ReplicationProgress> CreateReplicationProgressAsync()
+    {
+        var identity = (await QueryAsync(
+            "SELECT system_identifier, " +
+            "('x' || left(pg_catalog.pg_walfile_name(pg_catalog.pg_current_wal_lsn()), 8))::bit(32)::integer " +
+            "FROM pg_catalog.pg_control_system()",
+            reader => new ClusterIdentity(reader.GetInt64(0), reader.GetInt32(1)))).Single();
+        var progress = new ReplicationProgress();
+        progress.SetIdentity(identity);
+        return progress;
+    }
+
     public OutboxSlotReader CreateReader(
         string publicationName,
         string prefix,

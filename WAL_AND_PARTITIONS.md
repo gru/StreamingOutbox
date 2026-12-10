@@ -10,7 +10,7 @@
 2. **Рядом, в той же транзакции, бизнес-сервис кладёт копию сообщения в часовую партицию `outbox.messages_partitioned` (с `clock_timestamp()`):** это «чёрный ящик» на случай аварии (переполнение `max_slot_wal_keep_size` → инвалидация слота, ручное удаление слота, failover до синхронизации слота или переключение на другой кластер PostgreSQL с новым `system_identifier`).
 3. **Точные математические границы без эвристик по часам и без guard-таблиц:**
    - закрытая часовая партиция физически пломбируется (`LOCK TABLE <child> IN ACCESS EXCLUSIVE MODE` + `CHECK (false) NOT VALID`), после чего фиксируется её `sealed_lsn = pg_current_wal_insert_lsn()`;
-   - heartbeat продвигает `cdc-checkpoints` (`Lsn` + `SystemIdentifier`) даже в простое, поэтому запечатанные партиции удаляются через `DROP TABLE` (`lock_timeout = 50ms`, без `DELETE` и `VACUUM`) с атомарной проверкой `system_identifier` внутри SQL-функции;
+   - heartbeat продвигает `cdc-checkpoints` (`Lsn` + `SystemIdentifier` + `Timeline`) даже в простое, поэтому запечатанные партиции удаляются через `DROP TABLE` (`lock_timeout = 50ms`, без `DELETE` и `VACUUM`) с атомарной проверкой `system_identifier` внутри SQL-функции;
    - при потере/инвалидации слота активный лидер автоматически пересоздаёт `failover = true` слот (`LSN_A`), вычисляет точную нижнюю границу партиций по `outbox.partition_registry` (`WHERE sealed_lsn IS NULL OR sealed_lsn > checkpoint.Lsn`), дочитывает события keyset-пачками внутри `REPEATABLE READ READ ONLY` снапшота (`LSN_B >= LSN_A`), фиксирует новый `cdc-checkpoints` (`LSN_A`) и возвращается в штатный WAL-стрим.
 
 ### Что такое кадр `OBX` v1
@@ -58,7 +58,7 @@ PeriodicTimer (15 мин): ensure / drop / seal"]
         EVENTS["Топики событий
 outbox.events и др."]
         CKPT["Топик cdc-checkpoints (compact)
-Lsn + SystemIdentifier"]
+Lsn + SystemIdentifier + Timeline"]
     end
 
     TX --> EMIT
@@ -84,7 +84,7 @@ Lsn + SystemIdentifier"]
 | **1. Приложение (`sys_writer`)** | В той же транзакции, где меняет бизнес-данные, отправляет событие в быстрый WAL-канал и кладёт резервную копию в таблицу текущего часа. | `outbox.publish_message(..., p_write_to_table => true)` или батч `INSERT ... ON CONFLICT DO NOTHING` + `outbox.emit_frame($1, $2)`; прав на sequence не нужно. |
 | **2. PostgreSQL 17 (`WAL` и `PARTS`)** | WAL отвечает за быструю доставку в реальном времени; часовые партиции лежат рядом как «страховка» и не участвуют в репликации таблиц. | Пустая publication `outbox_wal_publication`; слот с `failover = true`; 3 `SECURITY DEFINER`-функции в `05-partition-backup.sql` (роли `sys_replication` не нужны права владельца). |
 | **3. Активный лидер (`CdcOutbox`)** | В штатном режиме читает только WAL, каждые 15 минут обслуживает партиции (без пула соединений), а при аварии слота сам чинит его и дочитывает пропущенное из таблицы. | Единый opt-in флаг `CdcOutbox:Partitions:Enabled` (по умолчанию `false` в коде, `true` в `docker-compose.yml`); `PeriodicTimer`; `OutboxHeartbeatEmitter` двигает LSN в простое. |
-| **4. Kafka (`cdc-checkpoints`)** | Хранит позицию WAL и паспорт кластера БД (`SystemIdentifier`) — этого хватает, чтобы обойтись без guard-таблиц в PostgreSQL. | `CheckpointState(Lsn, SystemIdentifier)` пишется в одной Kafka-транзакции с батчем событий; полная обратная совместимость со старым JSON. |
+| **4. Kafka (`cdc-checkpoints`)** | Хранит позицию WAL и паспорт кластера БД (`SystemIdentifier`, `Timeline`) — этого хватает, чтобы обойтись без guard-таблиц в PostgreSQL. | `CheckpointState(Lsn, SystemIdentifier, Timeline)` пишется в одной Kafka-транзакции с батчем событий; все поля записи обязательны. |
 
 ---
 
