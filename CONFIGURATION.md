@@ -30,7 +30,7 @@
 - `CdcOutbox:Kafka:SslCaLocation` — PEM-файл CA для проверки брокеров (режим `ssl`).
 - `CdcOutbox:Kafka:SslCertificateLocation` и `CdcOutbox:Kafka:SslKeyLocation` — файловая пара сертификат/ключ (режим `ssl`); `CdcOutbox:Kafka:SslKeyPassword` — пароль ключа, если зашифрован.
 - `CdcOutbox:Kafka:SslCertificateThumbprint` — SHA-1 thumbprint сертификата из хранилища пользователя (`CdcOutbox:Kafka:SslStoreName`, дефолт `My`; `CdcOutbox:Kafka:SslStoreLocation`, дефолт `CurrentUser`); приватный ключ должен быть экспортируемым.
-- Рекомендация: при `ssl` — ровно один источник сертификата: файловая пара ИЛИ thumbprint. Оба источника или ни одного — ошибка валидации старта.
+- Рекомендация: при `ssl` — ровно один источник сертификата: файловая пара ИЛИ thumbprint. Оба источника или ни одного — ошибка валидации старта. Источник «из хранилища по thumbprint» проверен вживую под mTLS + ACL secure-режимом стенда (STRUCTURE.md «Стенд»).
 
 ## Процессор — конвейер
 

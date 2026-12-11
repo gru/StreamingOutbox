@@ -1,5 +1,7 @@
 # Тестовый стенд проекта streaming-outbox (STRUCTURE.md «Стенд»; версии — AGENTS.md «Версии и контракты»):
 # Patroni/PostgreSQL 17 + etcd + HAProxy + Kafka KRaft + Prometheus.
+# Secure-режим (Kafka mTLS + ACL для пары cdc-outbox) — override
+# docker-compose.secure.yml поверх этого файла (STRUCTURE.md «Стенд»).
 # Минимальный перенос из исследовательского стенда streaming-polling-outbox:
 # PgBouncer, cdc-слой (SECURITY DEFINER peek/advance, sys_app), CDC-сервисы
 # polling/streaming и cAdvisor НЕ переносятся.
@@ -260,6 +262,8 @@ services:
       haproxy: {condition: service_healthy}
 
   # ---------- Kafka KRaft ----------
+  # Базовый режим — PLAINTEXT без авторизации. Secure-режим (SSL-листенер :9095,
+  # StandardAuthorizer) накладывает docker-compose.secure.yml.
 
   kafka1:
     image: apache/kafka:3.9.0
@@ -587,7 +591,8 @@ services:
       haproxy: {condition: service_healthy}
 
   # Kafka: доступность брокеров, offsets топиков, consumer lag. Говорит по
-  # обычному PLAINTEXT-протоколу, сами брокеры не настраиваются.
+  # обычному PLAINTEXT-протоколу (в secure-режиме это инфраструктурный листенер
+  # с принципалом ANONYMOUS — super user), сами брокеры не настраиваются.
   # Брокеры передаются флагами: бинарник не читает env KAFKA_BROKERS
   # (без флагов остаётся на дефолте kafka:9092).
   kafka-exporter:

@@ -18,6 +18,8 @@ cd "$(dirname "$0")/../.."
 
 # .env — порты и пароли (в git не попадает; дефолты как в .env.example)
 if [ -f .env ]; then . ./.env; fi
+# режим стенда (secure — .env.secure, ставит scripts/stand.sh up --secure)
+if [ -f .env.secure ]; then set -a; . ./.env.secure; set +a; fi
 POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-postgres}"
 WRITER_HTTP_PORT="${WRITER_HTTP_PORT:-18080}"
 KAFKA_VALIDATOR_HTTP_PORT="${KAFKA_VALIDATOR_HTTP_PORT:-18083}"
