@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using CdcOutbox.Core.Configuration;
+using CdcOutbox.Core.Kafka;
 using CdcOutbox.Core.Metrics;
 using CdcOutbox.Core.Processing;
 using Confluent.Kafka;
@@ -286,33 +287,45 @@ public sealed class LeadershipCoordinator(
             logger.LogWarning(
                 exception,
                 "Обнаружена потеря, инвалидация слота или смена ветки кластера — перезапускаю срок лидерства для сверки и авто-восстановления.");
-            var termDuration = Stopwatch.GetElapsedTime(_termStartedTicks);
-            await StopTermAsync(delivery);
-            var partitions = Volatile.Read(ref _assignedPartitions);
-            if (partitions is { Count: > 0 } && !_stoppingToken.IsCancellationRequested)
-            {
-                TimeSpan restartDelay;
-                if (termDuration >= _stableSessionInterval)
-                {
-                    _recoveryBackoff.Reset();
-                    Interlocked.Exchange(ref _consecutiveRecoveryRestarts, 1);
-                    restartDelay = TimeSpan.Zero;
-                }
-                else
-                {
-                    var consecutive = Interlocked.Increment(ref _consecutiveRecoveryRestarts);
-                    restartDelay = consecutive == 1
-                        ? TimeSpan.Zero
-                        : TimeSpan.FromMilliseconds(Math.Max(_recoveryBackoff.NextDelay().TotalMilliseconds, 1));
-                }
-
-                _ = GrantAsync(partitions, _stoppingToken, countFailover: false, initialDelay: restartDelay);
-            }
+            await RestartTermAsync(delivery);
+        }
+        catch (ProducerRecoveryRequiredException exception)
+        {
+            logger.LogWarning(
+                exception,
+                "Транзакционный продюсер непригоден (незавершённый откат или отказ открытия транзакции без fencing) — перезапускаю срок лидерства со свежим продюсером.");
+            await RestartTermAsync(delivery);
         }
         catch (Exception exception)
         {
             // терминальная ошибка доставки
             _fatal.TrySetException(exception);
+        }
+    }
+
+    private async Task RestartTermAsync(Task delivery)
+    {
+        var termDuration = Stopwatch.GetElapsedTime(_termStartedTicks);
+        await StopTermAsync(delivery);
+        var partitions = Volatile.Read(ref _assignedPartitions);
+        if (partitions is { Count: > 0 } && !_stoppingToken.IsCancellationRequested)
+        {
+            TimeSpan restartDelay;
+            if (termDuration >= _stableSessionInterval)
+            {
+                _recoveryBackoff.Reset();
+                Interlocked.Exchange(ref _consecutiveRecoveryRestarts, 1);
+                restartDelay = TimeSpan.Zero;
+            }
+            else
+            {
+                var consecutive = Interlocked.Increment(ref _consecutiveRecoveryRestarts);
+                restartDelay = consecutive == 1
+                    ? TimeSpan.Zero
+                    : TimeSpan.FromMilliseconds(Math.Max(_recoveryBackoff.NextDelay().TotalMilliseconds, 1));
+            }
+
+            _ = GrantAsync(partitions, _stoppingToken, countFailover: false, initialDelay: restartDelay);
         }
     }
 
@@ -358,6 +371,10 @@ public sealed class LeadershipCoordinator(
             catch (SlotRecoveryRequiredException)
             {
                 // остановка срока ради перезапуска через авто-восстановление из партиций
+            }
+            catch (ProducerRecoveryRequiredException)
+            {
+                // срок и так останавливается: продюсер пересоздастся следующим сроком
             }
             catch (OperationCanceledException)
             {

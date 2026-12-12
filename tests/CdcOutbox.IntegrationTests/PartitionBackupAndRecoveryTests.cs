@@ -578,8 +578,9 @@ public sealed class PartitionBackupAndRecoveryTests(IntegrationFixture fixture)
                     new CheckpointState(highPrePitrCheckpoint, currentSysId, currentTimeline),
                     CancellationToken.None);
 
-                // Первая попытка фиксирует маркер 0/1, создаёт слот A (< C), коммитит 1-ю пачку и падает на 2-й пачке
-                await Should.ThrowAsync<KafkaException>(
+                // Первая попытка фиксирует маркер 0/1, создаёт слот A (< C), коммитит 1-ю пачку
+                // и падает на 2-й пачке: отказ begin без fencing — продюсер непригоден, срок перезапускается
+                await Should.ThrowAsync<ProducerRecoveryRequiredException>(
                     () => interruptedTerm.StartupChecks.RunAllAsync(CancellationToken.None));
 
                 var createdSlotLsn = await slotProvisioner.GetConfirmedFlushAsync(CancellationToken.None);
@@ -1453,11 +1454,12 @@ public sealed class PartitionBackupAndRecoveryTests(IntegrationFixture fixture)
 
         public string Name => inner.Name;
 
+        // как реальный клиент при незавершённом откате — следующий begin отклоняется бессрочно
         public void BeginTransaction()
         {
             if (Interlocked.Increment(ref _beginCalls) == failingCall)
             {
-                throw new KafkaException(new Error(ErrorCode.Local_Transport));
+                throw new KafkaException(new Error(ErrorCode.Local_State, "Operation not valid in state BeginAbort"));
             }
 
             inner.BeginTransaction();

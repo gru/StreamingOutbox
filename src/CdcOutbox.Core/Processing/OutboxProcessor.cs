@@ -130,6 +130,11 @@ public sealed class OutboxProcessor(
                 // fencing наружу: координатор остановит доставку без финального сохранения
                 throw;
             }
+            catch (ProducerRecoveryRequiredException)
+            {
+                // продюсер непригоден: наружу — координатор перезапустит срок со свежим продюсером
+                throw;
+            }
             catch (Exception exception)
             {
                 logger.LogError(exception, "Цикл публикации завершился с ошибкой.");

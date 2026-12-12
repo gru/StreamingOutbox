@@ -37,6 +37,7 @@ public sealed class FencingTests
     [InlineData(ErrorCode.Local_State)]
     [InlineData(ErrorCode.Local_Conflict)]
     [InlineData(ErrorCode.Local_MsgTimedOut)]
+    [InlineData(ErrorCode.InvalidTxnState)]
     [InlineData(ErrorCode.UnknownTopicOrPart)]
     public void IsFenced_OtherErrorsAreNotFencing(ErrorCode code)
     {

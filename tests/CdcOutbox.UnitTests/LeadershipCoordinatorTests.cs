@@ -233,6 +233,41 @@ public sealed class LeadershipCoordinatorTests
     }
 
     [Fact]
+    public async Task ProducerRecoveryRequired_RestartsTermWithFreshProducerAndKeepsLeadership()
+    {
+        // последовательность реального клиента при недоступном координаторе: commit требует отката,
+        // откат не завершается — продюсер непригоден, на месте не исправить
+        var commits = 0;
+        var harness = new Harness(
+            messages: [CreateMessage(0x100)],
+            onCommit: () => Interlocked.Increment(ref commits) == 1
+                ? new KafkaTxnRequiresAbortException(new Error(ErrorCode.Local_TimedOut))
+                : null,
+            onAbort: () => new KafkaRetriableException(new Error(ErrorCode.Local_TimedOut)));
+        harness.Coordinator.HandlePartitionsAssigned(Partitions(), CancellationToken.None);
+
+        var restarted = await TestWait.WaitForAsync(
+            () => harness.Checks.Invocations >= 2 && harness.Producers.Count == 2 && harness.Producer.Produced.Count >= 2,
+            TimeSpan.FromSeconds(10));
+
+        restarted.ShouldBeTrue();
+        harness.Coordinator.IsLeading.ShouldBeTrue();
+        harness.Coordinator.Fatal.IsCompleted.ShouldBeFalse();
+        var text = await MetricsExport.ExportAsync(harness.Registry);
+        text.ShouldContain("outbox_failovers_total{slot=\"it_slot\"} 1");
+        text.ShouldContain("outbox_processor_is_active{slot=\"it_slot\"} 1");
+
+        // подсчёт после остановки доставки: запись вызовов продюсера завершена
+        harness.Coordinator.HandlePartitionsRevoked();
+        // застрявший продюсер не опрашивается повторно; новый срок — свежий продюсер и стартовые проверки
+        harness.Producers[0].TransactionCalls.ShouldBe(["init", "begin", "commit", "abort"]);
+        harness.Producers[0].Disposed.ShouldBeTrue();
+        harness.Producers[1].TransactionCalls.Count(call => call == "init").ShouldBe(1);
+        harness.Producers[1].Produced.Count(entry => entry.Topic == "orders.events").ShouldBe(1);
+        harness.Producers[1].Produced.Count(entry => entry.Topic == "cdc-checkpoints").ShouldBe(1);
+    }
+
+    [Fact]
     public async Task SlotRecoveryRequired_RestartsTermWithFreshProducerAndRunsStartupChecksAgain()
     {
         var readerCalls = 0;
@@ -326,7 +361,8 @@ public sealed class LeadershipCoordinatorTests
             int retryDelaySeconds = 1,
             Exception? failure = null,
             bool partitionsEnabled = false,
-            Func<Exception?>? failureFactory = null)
+            Func<Exception?>? failureFactory = null,
+            Func<Exception?>? onAbort = null)
         {
             Registry = new CollectorRegistry();
             Metrics = new OutboxMetrics(Registry, slotName: "it_slot");
@@ -342,7 +378,7 @@ public sealed class LeadershipCoordinatorTests
             // на скоуп каждого периода лидерства (резолвят координатор и публикатор)
             services.AddScoped<IProducer<byte[], byte[]>>(_ =>
             {
-                var producer = new FakeProducer { OnCommit = onCommit, OnInitTransactions = onInit };
+                var producer = new FakeProducer { OnCommit = onCommit, OnInitTransactions = onInit, OnAbort = onAbort };
                 Producers.Add(producer);
                 return producer;
             });

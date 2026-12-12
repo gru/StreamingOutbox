@@ -428,6 +428,31 @@ public sealed class OutboxPublisherTests
     }
 
     [Theory]
+    [InlineData(ErrorCode.Local_TimedOut)]
+    [InlineData(ErrorCode.Local_Resolve)]
+    public async Task Publish_FencedCommitWithFailedAbort_ThrowsLeadershipLost(ErrorCode abortCode)
+    {
+        // транзакция упала по fencing, откат — по другой причине: fencing транзакции важнее
+        var producer = new FakeProducer
+        {
+            OnCommit = static () => new KafkaException(new Error(ErrorCode.Local_Fenced)),
+            OnAbort = () => new KafkaException(new Error(abortCode)),
+        };
+        var channel = Channel.CreateBounded<OutboxMessage>(new BoundedChannelOptions(16));
+        await channel.Writer.WriteAsync(CreateMessage(id: 1, key: "1", transactionEndLsn: 0x100));
+        channel.Writer.Complete();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        var exception = await TestAssert.AssertThrowsAsync<LeadershipLostException>(
+            CreatePublisher(producer, new OutboxMetrics(new CollectorRegistry(), slotName: "it_slot"))
+                .PublishAsync(channel.Reader, cts.Token));
+
+        // причина fencing — транзакция, а не неудачный откат
+        exception.InnerException.ShouldBeOfType<KafkaException>().Error.Code.ShouldBe(ErrorCode.Local_Fenced);
+        producer.TransactionCalls.ShouldBe(["begin", "commit", "abort"]);
+    }
+
+    [Theory]
     [InlineData(ErrorCode.Local_Fenced)]
     [InlineData(ErrorCode.ProducerFenced)]
     public async Task Publish_BeginFenced_ThrowsLeadershipLostWithoutAbort(ErrorCode code)
@@ -451,6 +476,7 @@ public sealed class OutboxPublisherTests
     [InlineData(ErrorCode.ProducerFenced)]
     public async Task Publish_IdleCheckpointCommitFenced_ThrowsLeadershipLost(ErrorCode code)
     {
+        var registry = new CollectorRegistry();
         var producer = new FakeProducer { OnCommit = () => new KafkaException(new Error(code)) };
         var progress = new ReplicationProgress();
         progress.SetIdentity(Identity);
@@ -459,8 +485,13 @@ public sealed class OutboxPublisherTests
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
 
         await TestAssert.AssertThrowsAsync<LeadershipLostException>(
-            CreatePublisher(producer, new OutboxMetrics(new CollectorRegistry(), slotName: "it_slot"), progress: progress)
+            CreatePublisher(producer, new OutboxMetrics(registry, slotName: "it_slot"), progress: progress)
                 .PublishAsync(channel.Reader, cts.Token));
+
+        // финальный checkpoint на заблокированном продюсере не пытается сохраниться: попытки и ложной ошибки нет
+        producer.TransactionCalls.ShouldBe(["begin", "commit", "abort"]);
+        var text = await MetricsExport.ExportAsync(registry);
+        text.ShouldNotContain("outbox_checkpoint_errors_total{");
     }
 
     [Fact]
@@ -484,6 +515,189 @@ public sealed class OutboxPublisherTests
 
         Fencing.IsFenced(exception.InnerException!).ShouldBeTrue();
         producer.TransactionCalls.ShouldContain("abort");
+    }
+
+    [Theory]
+    [InlineData(ErrorCode.Local_Conflict)]
+    [InlineData(ErrorCode.Local_State)]
+    public async Task Publish_BeginFailsWithoutFencing_RequiresProducerRecovery(ErrorCode code)
+    {
+        // коды реального клиента при незавершённом откате: «Conflicting abort_transaction API call
+        // is already in progress», затем «Operation not valid in state BeginAbort»
+        var registry = new CollectorRegistry();
+        var producer = new FakeProducer { OnBegin = () => new KafkaException(new Error(code)) };
+        var progress = new ReplicationProgress();
+        progress.SetIdentity(Identity);
+        var channel = Channel.CreateBounded<OutboxMessage>(new BoundedChannelOptions(16));
+        await channel.Writer.WriteAsync(CreateMessage(id: 1, key: "1", transactionEndLsn: 0x100));
+        channel.Writer.Complete();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        var exception = await TestAssert.AssertThrowsAsync<ProducerRecoveryRequiredException>(
+            CreatePublisher(producer, new OutboxMetrics(registry, slotName: "it_slot"), progress: progress)
+                .PublishAsync(channel.Reader, cts.Token));
+
+        Fencing.IsFenced(exception.InnerException!).ShouldBeFalse();
+        producer.Produced.ShouldBeEmpty();
+        producer.TransactionCalls.ShouldBeEmpty();
+        progress.DeliveredPosition.ShouldBe(0UL);
+        var text = await MetricsExport.ExportAsync(registry);
+        text.ShouldContain("outbox_processor_errors_total{slot=\"it_slot\"} 1");
+    }
+
+    [Fact]
+    public async Task Publish_BeginFailsWithoutFencingOnSecondBatch_IsNotSilentlyDropped()
+    {
+        var begins = 0;
+        var producer = new FakeProducer
+        {
+            OnBegin = () => Interlocked.Increment(ref begins) == 2
+                ? new KafkaException(new Error(ErrorCode.Local_State))
+                : null,
+        };
+        var channel = Channel.CreateBounded<OutboxMessage>(new BoundedChannelOptions(16));
+        await channel.Writer.WriteAsync(CreateMessage(id: 1, key: "1"));
+        await channel.Writer.WriteAsync(CreateMessage(id: 2, key: "2"));
+        channel.Writer.Complete();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        // прежде исключение begin глоталось общим catch: публикация завершалась штатно,
+        // а второе сообщение молча терялось
+        await TestAssert.AssertThrowsAsync<ProducerRecoveryRequiredException>(
+            CreatePublisher(producer, new OutboxMetrics(new CollectorRegistry(), slotName: "it_slot"), batchSize: 1)
+                .PublishAsync(channel.Reader, cts.Token));
+
+        ProducedKeys(producer).ShouldBe(["1"]);
+    }
+
+    [Theory]
+    [InlineData(ErrorCode.Local_TimedOut)]
+    [InlineData(ErrorCode.Local_Resolve)]
+    // координатор доступен, но транзакция на брокере уже завершена: фатальный ответ на откат
+    [InlineData(ErrorCode.InvalidTxnState)]
+    public async Task Publish_AbortFailsWithoutFencing_RequiresProducerRecovery(ErrorCode abortCode)
+    {
+        // последовательность реального клиента при недоступном координаторе: commit требует отката,
+        // откат не завершается («Timed out waiting for operation to finish, retry call to resume»)
+        var registry = new CollectorRegistry();
+        var commits = 0;
+        var producer = new FakeProducer
+        {
+            OnCommit = () => Interlocked.Increment(ref commits) == 3
+                ? new KafkaTxnRequiresAbortException(new Error(ErrorCode.Local_TimedOut))
+                : null,
+            OnAbort = () => new KafkaException(new Error(abortCode)),
+        };
+        var progress = new ReplicationProgress();
+        progress.SetIdentity(Identity);
+        var channel = Channel.CreateBounded<OutboxMessage>(new BoundedChannelOptions(16));
+        await channel.Writer.WriteAsync(CreateMessage(id: 1, key: "1", transactionEndLsn: 0x100));
+        await channel.Writer.WriteAsync(CreateMessage(id: 2, key: "2", transactionEndLsn: 0x200));
+        await channel.Writer.WriteAsync(CreateMessage(id: 3, key: "3", transactionEndLsn: 0x300));
+        channel.Writer.Complete();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        var exception = await Should.ThrowAsync<ProducerRecoveryRequiredException>(
+            () => CreatePublisher(producer, new OutboxMetrics(registry, slotName: "it_slot"), batchSize: 1, progress: progress)
+                .PublishAsync(channel.Reader, cts.Token));
+
+        exception.InnerException.ShouldBeOfType<KafkaException>().Error.Code.ShouldBe(abortCode);
+        exception.TransactionError.ShouldBeOfType<KafkaTxnRequiresAbortException>();
+        // на непригодном продюсере цикл не повторяется и финальный checkpoint не сохраняется
+        producer.TransactionCalls.ShouldBe(["begin", "commit", "begin", "commit", "begin", "commit", "abort"]);
+        progress.DeliveredPosition.ShouldBe(0x200UL);
+        progress.CheckpointedPosition.ShouldBe(0x100UL);
+        var text = await MetricsExport.ExportAsync(registry);
+        // третье сообщение получило delivery-репорт, но не зафиксировано: водяной знак его не учитывает
+        text.ShouldContain("outbox_processor_sent_messages_total{slot=\"it_slot\"} 3");
+        text.ShouldContain("outbox_processor_pending_events_current{slot=\"it_slot\"} 0");
+        text.ShouldNotContain("outbox_checkpoint_errors_total{");
+    }
+
+    [Fact]
+    public async Task Publish_IdleCheckpointAbortFailsWithoutFencing_RequiresProducerRecovery()
+    {
+        var producer = new FakeProducer((_, _) => Task.FromException<DeliveryResult<byte[], byte[]>>(
+            new ProduceException<byte[], byte[]>(new Error(ErrorCode.Local_PurgeQueue), new DeliveryResult<byte[], byte[]>())))
+        {
+            OnAbort = static () => new KafkaRetriableException(new Error(ErrorCode.Local_TimedOut)),
+        };
+        var registry = new CollectorRegistry();
+        var progress = new ReplicationProgress();
+        progress.SetIdentity(Identity);
+        progress.MarkDelivered(0x100);
+        var channel = Channel.CreateBounded<OutboxMessage>(new BoundedChannelOptions(16));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        var exception = await Should.ThrowAsync<ProducerRecoveryRequiredException>(
+            () => CreatePublisher(producer, new OutboxMetrics(registry, slotName: "it_slot"), progress: progress)
+                .PublishAsync(channel.Reader, cts.Token));
+
+        exception.TransactionError.ShouldBeOfType<ProduceException<byte[], byte[]>>();
+        // повтор по кадансу на непригодном продюсере не выполняется, неудачное сохранение учтено
+        producer.TransactionCalls.ShouldBe(["begin", "abort"]);
+        progress.CheckpointedPosition.ShouldBe(0UL);
+        var text = await MetricsExport.ExportAsync(registry);
+        text.ShouldContain("outbox_checkpoint_errors_total{slot=\"it_slot\"} 1");
+    }
+
+    [Theory]
+    [InlineData(ErrorCode.Local_Conflict)]
+    [InlineData(ErrorCode.Local_State)]
+    public async Task Publish_IdleCheckpointBeginFailsWithoutFencing_RequiresProducerRecovery(ErrorCode code)
+    {
+        var producer = new FakeProducer { OnBegin = () => new KafkaException(new Error(code)) };
+        var registry = new CollectorRegistry();
+        var progress = new ReplicationProgress();
+        progress.SetIdentity(Identity);
+        progress.MarkDelivered(0x100);
+        var channel = Channel.CreateBounded<OutboxMessage>(new BoundedChannelOptions(16));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        var exception = await TestAssert.AssertThrowsAsync<ProducerRecoveryRequiredException>(
+            CreatePublisher(producer, new OutboxMetrics(registry, slotName: "it_slot"), progress: progress)
+                .PublishAsync(channel.Reader, cts.Token));
+
+        Fencing.IsFenced(exception.InnerException!).ShouldBeFalse();
+        producer.TransactionCalls.ShouldBeEmpty();
+        progress.CheckpointedPosition.ShouldBe(0UL);
+        // неудачное сохранение учтено метрикой ошибок checkpoint
+        var text = await MetricsExport.ExportAsync(registry);
+        text.ShouldContain("outbox_checkpoint_errors_total{slot=\"it_slot\"} 1");
+    }
+
+    [Fact]
+    public async Task Publish_IdleCheckpointFailsOnceWithSuccessfulAbort_RetriesByCadence()
+    {
+        var registry = new CollectorRegistry();
+        var commits = 0;
+        var producer = new FakeProducer
+        {
+            OnCommit = () => Interlocked.Increment(ref commits) == 1
+                ? new IOException("координатор транзакций недоступен")
+                : null,
+        };
+        var progress = new ReplicationProgress();
+        progress.SetIdentity(Identity);
+        progress.MarkDelivered(0x100);
+        var channel = Channel.CreateBounded<OutboxMessage>(new BoundedChannelOptions(16));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        var publishing = CreatePublisher(
+                producer,
+                new OutboxMetrics(registry, slotName: "it_slot"),
+                retryDelaySeconds: 1,
+                progress: progress)
+            .PublishAsync(channel.Reader, cts.Token);
+        var saved = await TestWait.WaitForAsync(() => progress.CheckpointedPosition == 0x100, TimeSpan.FromSeconds(10));
+        saved.ShouldBeTrue();
+        await cts.CancelAsync();
+        await publishing;
+
+        // успешный откат — не непригодность: сбой учтён и повторён по каденсу
+        producer.TransactionCalls.ShouldBe(["begin", "commit", "abort", "begin", "commit"]);
+        var text = await MetricsExport.ExportAsync(registry);
+        text.ShouldContain("outbox_checkpoint_errors_total{slot=\"it_slot\"} 1");
     }
 
     [Fact]

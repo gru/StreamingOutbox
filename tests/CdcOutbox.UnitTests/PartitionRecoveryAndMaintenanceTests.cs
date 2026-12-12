@@ -368,6 +368,44 @@ public sealed class PartitionRecoveryAndMaintenanceTests
         producer.TransactionCalls.ShouldBeEmpty();
     }
 
+    [Theory]
+    [InlineData(ErrorCode.Local_Conflict)]
+    [InlineData(ErrorCode.Local_State)]
+    public async Task PublishRecoveryBatch_BeginFailsWithoutFencing_RequiresProducerRecovery(ErrorCode code)
+    {
+        var producer = new FakeProducer { OnBegin = () => new KafkaException(new Error(code)) };
+        var publisher = CreatePublisher(producer, new OutboxMetrics(new CollectorRegistry(), slotName: "it_slot"), new ReplicationProgress());
+
+        var exception = await Should.ThrowAsync<ProducerRecoveryRequiredException>(
+            () => publisher.PublishRecoveryBatchAsync([CreateMessage(1, DateTime.UtcNow)], CancellationToken.None));
+
+        Fencing.IsFenced(exception.InnerException!).ShouldBeFalse();
+        producer.Produced.ShouldBeEmpty();
+        producer.TransactionCalls.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task PublishRecoveryBatch_AbortFailsWithoutFencing_RequiresProducerRecovery()
+    {
+        // последовательность реального клиента при недоступном координаторе: commit требует отката,
+        // откат не завершается («Timed out waiting for operation to finish, retry call to resume»)
+        var registry = new CollectorRegistry();
+        var producer = new FakeProducer
+        {
+            OnCommit = static () => new KafkaTxnRequiresAbortException(new Error(ErrorCode.Local_TimedOut)),
+            OnAbort = static () => new KafkaRetriableException(new Error(ErrorCode.Local_TimedOut)),
+        };
+        var publisher = CreatePublisher(producer, new OutboxMetrics(registry, slotName: "it_slot"), new ReplicationProgress());
+
+        var exception = await Should.ThrowAsync<ProducerRecoveryRequiredException>(
+            () => publisher.PublishRecoveryBatchAsync([CreateMessage(1, DateTime.UtcNow)], CancellationToken.None));
+
+        exception.TransactionError.ShouldBeOfType<KafkaTxnRequiresAbortException>();
+        producer.TransactionCalls.ShouldBe(["begin", "commit", "abort"]);
+        var text = await MetricsExport.ExportAsync(registry);
+        text.ShouldContain("outbox_processor_pending_events_current{slot=\"it_slot\"} 0");
+    }
+
     private static OutboxPublisher CreatePublisher(
         IProducer<byte[], byte[]> producer,
         OutboxMetrics metrics,

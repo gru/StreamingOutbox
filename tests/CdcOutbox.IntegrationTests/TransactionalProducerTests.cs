@@ -11,7 +11,8 @@ namespace CdcOutbox.IntegrationTests;
 /// Платформенное допущение пересоздания продюсера на период лидерства:
 /// повторный InitTransactions на готовом экземпляре невалиден, свежий
 /// экземпляр с тем же transactional.id инициализируется — бамп эпохи
-/// в координаторе транзакций fenced'ит прежний экземпляр.
+/// в координаторе транзакций fenced'ит прежний экземпляр и отбрасывает
+/// его брошенную транзакцию.
 /// </summary>
 [Collection("integration")]
 public sealed class TransactionalProducerTests(IntegrationFixture fixture)
@@ -62,6 +63,39 @@ public sealed class TransactionalProducerTests(IntegrationFixture fixture)
         {
             first.Dispose();
         }
+    }
+
+    [Fact]
+    public async Task UnfinishedTransaction_DisposedInstance_FreshProducerRecoversAndAbandonedRecordsStayInvisible()
+    {
+        var topicName = IntegrationFixture.NewName();
+        await fixture.CreateTopicAsync(topicName);
+
+        // непригодный продюсер освобождается вместе со скоупом срока с незакрытой транзакцией
+        using (var abandoned = BuildProducer())
+        {
+            abandoned.InitTransactions(TimeSpan.FromSeconds(30));
+            abandoned.BeginTransaction();
+            await abandoned.ProduceAsync(
+                new TopicPartition(topicName, new Partition(0)),
+                new Message<byte[], byte[]> { Value = [1] },
+                CancellationToken.None);
+        }
+
+        // новый срок: свежий экземпляр с тем же transactional.id — бамп эпохи
+        // отбрасывает брошенную транзакцию, запись непригодного не видна read_committed
+        using var fresh = BuildProducer();
+        fresh.InitTransactions(TimeSpan.FromSeconds(30));
+        fresh.BeginTransaction();
+        await fresh.ProduceAsync(
+            new TopicPartition(topicName, new Partition(0)),
+            new Message<byte[], byte[]> { Value = [2] },
+            CancellationToken.None);
+        fresh.CommitTransaction(TimeSpan.FromSeconds(30));
+
+        var visible = fixture.ConsumeTopic(topicName, expected: 1, idleWindow: TimeSpan.FromSeconds(3));
+
+        visible.ShouldHaveSingleItem().Message.Value.ShouldBe([2]);
     }
 
     private IProducer<byte[], byte[]> BuildProducer() =>
