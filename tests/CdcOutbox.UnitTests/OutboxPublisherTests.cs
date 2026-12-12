@@ -348,12 +348,14 @@ public sealed class OutboxPublisherTests
         text.ShouldContain("outbox_processor_errors_total{slot=\"it_slot\"} 1");
     }
 
-    [Fact]
-    public async Task Publish_CommitFenced_ThrowsLeadershipLost()
+    [Theory]
+    [InlineData(ErrorCode.Local_Fenced)]
+    [InlineData(ErrorCode.ProducerFenced)]
+    public async Task Publish_CommitFenced_ThrowsLeadershipLost(ErrorCode code)
     {
         var registry = new CollectorRegistry();
         var metrics = new OutboxMetrics(registry, slotName: "it_slot");
-        var producer = new FakeProducer { OnCommit = static () => new KafkaException(new Error(ErrorCode.ProducerFenced)) };
+        var producer = new FakeProducer { OnCommit = () => new KafkaException(new Error(code)) };
         var channel = Channel.CreateBounded<OutboxMessage>(new BoundedChannelOptions(16));
         await channel.Writer.WriteAsync(CreateMessage(id: 1, key: "1", transactionEndLsn: 0x100));
         channel.Writer.Complete();
@@ -367,6 +369,121 @@ public sealed class OutboxPublisherTests
         // не вызывался — серии-значения errors_total в экспорте нет
         var text = await MetricsExport.ExportAsync(registry);
         text.ShouldNotContain("outbox_processor_errors_total{");
+    }
+
+    [Fact]
+    public async Task Publish_FencedWhileIdle_ThrowsLeadershipLost()
+    {
+        // последовательность реального клиента: очередь простаивающего продюсера очищена,
+        // код fencing приносит commit той же пачки
+        var registry = new CollectorRegistry();
+        var metrics = new OutboxMetrics(registry, slotName: "it_slot");
+        var producer = new FakeProducer((_, _) => Task.FromException<DeliveryResult<byte[], byte[]>>(
+            new ProduceException<byte[], byte[]>(new Error(ErrorCode.Local_PurgeQueue), new DeliveryResult<byte[], byte[]>())))
+        {
+            OnCommit = static () => new KafkaException(new Error(ErrorCode.Local_Fenced)),
+        };
+        var channel = Channel.CreateBounded<OutboxMessage>(new BoundedChannelOptions(16));
+        await channel.Writer.WriteAsync(CreateMessage(id: 1, key: "1", transactionEndLsn: 0x100));
+        channel.Writer.Complete();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        var publishing = CreatePublisher(producer, metrics).PublishAsync(channel.Reader, cts.Token);
+        var exception = await TestAssert.AssertThrowsAsync<LeadershipLostException>(publishing);
+
+        Fencing.IsFenced(exception.InnerException!).ShouldBeTrue();
+        // цикл не повторился: одна попытка публикации
+        producer.Produced.ShouldHaveSingleItem();
+        producer.TransactionCalls.ShouldBe(["begin", "commit", "abort"]);
+        var text = await MetricsExport.ExportAsync(registry);
+        text.ShouldContain("outbox_processor_pending_events_current{slot=\"it_slot\"} 0");
+    }
+
+    [Theory]
+    [InlineData(ErrorCode.Local_Fenced)]
+    [InlineData(ErrorCode.ProducerFenced)]
+    public async Task Publish_AbortFenced_ThrowsLeadershipLost(ErrorCode code)
+    {
+        // commit не прошёл по другой причине, а откат заблокирован fencing
+        var registry = new CollectorRegistry();
+        var metrics = new OutboxMetrics(registry, slotName: "it_slot");
+        var producer = new FakeProducer
+        {
+            OnCommit = static () => new KafkaException(new Error(ErrorCode.Local_Inconsistent)),
+            OnAbort = () => new KafkaException(new Error(code)),
+        };
+        var channel = Channel.CreateBounded<OutboxMessage>(new BoundedChannelOptions(16));
+        await channel.Writer.WriteAsync(CreateMessage(id: 1, key: "1", transactionEndLsn: 0x100));
+        channel.Writer.Complete();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        var publishing = CreatePublisher(producer, metrics).PublishAsync(channel.Reader, cts.Token);
+        var exception = await TestAssert.AssertThrowsAsync<LeadershipLostException>(publishing);
+
+        // причина fencing — откат: его ошибка внутри LeadershipLostException
+        exception.InnerException.ShouldBeOfType<KafkaException>().Error.Code.ShouldBe(code);
+        producer.TransactionCalls.ShouldContain("abort");
+        var text = await MetricsExport.ExportAsync(registry);
+        text.ShouldContain("outbox_processor_pending_events_current{slot=\"it_slot\"} 0");
+    }
+
+    [Theory]
+    [InlineData(ErrorCode.Local_Fenced)]
+    [InlineData(ErrorCode.ProducerFenced)]
+    public async Task Publish_BeginFenced_ThrowsLeadershipLostWithoutAbort(ErrorCode code)
+    {
+        var producer = new FakeProducer { OnBegin = () => new KafkaException(new Error(code)) };
+        var metrics = new OutboxMetrics(new CollectorRegistry(), slotName: "it_slot");
+        var channel = Channel.CreateBounded<OutboxMessage>(new BoundedChannelOptions(16));
+        await channel.Writer.WriteAsync(CreateMessage(id: 1, key: "1", transactionEndLsn: 0x100));
+        channel.Writer.Complete();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        await TestAssert.AssertThrowsAsync<LeadershipLostException>(
+            CreatePublisher(producer, metrics).PublishAsync(channel.Reader, cts.Token));
+
+        producer.Produced.ShouldBeEmpty();
+        producer.TransactionCalls.ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData(ErrorCode.Local_Fenced)]
+    [InlineData(ErrorCode.ProducerFenced)]
+    public async Task Publish_IdleCheckpointCommitFenced_ThrowsLeadershipLost(ErrorCode code)
+    {
+        var producer = new FakeProducer { OnCommit = () => new KafkaException(new Error(code)) };
+        var progress = new ReplicationProgress();
+        progress.SetIdentity(Identity);
+        progress.MarkDelivered(0x100);
+        var channel = Channel.CreateBounded<OutboxMessage>(new BoundedChannelOptions(16));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        await TestAssert.AssertThrowsAsync<LeadershipLostException>(
+            CreatePublisher(producer, new OutboxMetrics(new CollectorRegistry(), slotName: "it_slot"), progress: progress)
+                .PublishAsync(channel.Reader, cts.Token));
+    }
+
+    [Fact]
+    public async Task Publish_IdleCheckpointFencedAbort_ThrowsLeadershipLost()
+    {
+        // fencing виден только в откате: сбой доставки очистил очередь, commit не достигнут
+        var producer = new FakeProducer((_, _) => Task.FromException<DeliveryResult<byte[], byte[]>>(
+            new ProduceException<byte[], byte[]>(new Error(ErrorCode.Local_PurgeQueue), new DeliveryResult<byte[], byte[]>())))
+        {
+            OnAbort = static () => new KafkaException(new Error(ErrorCode.Local_Fenced)),
+        };
+        var progress = new ReplicationProgress();
+        progress.SetIdentity(Identity);
+        progress.MarkDelivered(0x100);
+        var channel = Channel.CreateBounded<OutboxMessage>(new BoundedChannelOptions(16));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        var publishing = CreatePublisher(producer, new OutboxMetrics(new CollectorRegistry(), slotName: "it_slot"), progress: progress)
+            .PublishAsync(channel.Reader, cts.Token);
+        var exception = await TestAssert.AssertThrowsAsync<LeadershipLostException>(publishing);
+
+        Fencing.IsFenced(exception.InnerException!).ShouldBeTrue();
+        producer.TransactionCalls.ShouldContain("abort");
     }
 
     [Fact]

@@ -313,17 +313,59 @@ public sealed class PartitionRecoveryAndMaintenanceTests
         syncFencedProducer.TransactionCalls.ShouldContain("abort");
         var syncFencedExported = await MetricsExport.ExportAsync(syncFencedRegistry);
         syncFencedExported.ShouldContain("outbox_processor_pending_events_current{slot=\"it_slot\"} 0");
+    }
 
-        // ProducerFenced на самом BeginTransaction() — LeadershipLostException без вызова abort
-        var beginFencedProducer = new BeginFencingProducer(new FakeProducer());
-        var beginFencedPublisher = CreatePublisher(
-            beginFencedProducer,
-            new OutboxMetrics(new CollectorRegistry(), slotName: "it_slot"),
-            new ReplicationProgress());
+    [Theory]
+    [InlineData(ErrorCode.Local_Fenced)]
+    [InlineData(ErrorCode.ProducerFenced)]
+    public async Task PublishRecoveryBatch_CommitFenced_ThrowsLeadershipLost(ErrorCode code)
+    {
+        var registry = new CollectorRegistry();
+        var producer = new FakeProducer { OnCommit = () => new KafkaException(new Error(code)) };
+        var publisher = CreatePublisher(producer, new OutboxMetrics(registry, slotName: "it_slot"), new ReplicationProgress());
 
         await Should.ThrowAsync<LeadershipLostException>(
-            () => beginFencedPublisher.PublishRecoveryBatchAsync(batch, CancellationToken.None));
-        beginFencedProducer.AbortCalls.ShouldBe(0);
+            () => publisher.PublishRecoveryBatchAsync([CreateMessage(1, DateTime.UtcNow)], CancellationToken.None));
+
+        producer.TransactionCalls.ShouldBe(["begin", "commit", "abort"]);
+        var text = await MetricsExport.ExportAsync(registry);
+        text.ShouldContain("outbox_processor_pending_events_current{slot=\"it_slot\"} 0");
+    }
+
+    [Fact]
+    public async Task PublishRecoveryBatch_FencedWhileIdle_ThrowsLeadershipLost()
+    {
+        // последовательность реального клиента простаивающего продюсера: очередь очищена,
+        // код fencing отвечает только откат
+        var registry = new CollectorRegistry();
+        var producer = new FakeProducer((_, _) => Task.FromException<DeliveryResult<byte[], byte[]>>(
+            new ProduceException<byte[], byte[]>(new Error(ErrorCode.Local_PurgeQueue), new DeliveryResult<byte[], byte[]>())))
+        {
+            OnAbort = static () => new KafkaException(new Error(ErrorCode.Local_Fenced)),
+        };
+        var publisher = CreatePublisher(producer, new OutboxMetrics(registry, slotName: "it_slot"), new ReplicationProgress());
+
+        await Should.ThrowAsync<LeadershipLostException>(
+            () => publisher.PublishRecoveryBatchAsync([CreateMessage(1, DateTime.UtcNow)], CancellationToken.None));
+
+        producer.TransactionCalls.ShouldBe(["begin", "abort"]);
+        var text = await MetricsExport.ExportAsync(registry);
+        text.ShouldContain("outbox_processor_pending_events_current{slot=\"it_slot\"} 0");
+    }
+
+    [Theory]
+    [InlineData(ErrorCode.Local_Fenced)]
+    [InlineData(ErrorCode.ProducerFenced)]
+    public async Task PublishRecoveryBatch_BeginFenced_ThrowsLeadershipLostWithoutAbort(ErrorCode code)
+    {
+        var producer = new FakeProducer { OnBegin = () => new KafkaException(new Error(code)) };
+        var publisher = CreatePublisher(producer, new OutboxMetrics(new CollectorRegistry(), slotName: "it_slot"), new ReplicationProgress());
+
+        await Should.ThrowAsync<LeadershipLostException>(
+            () => publisher.PublishRecoveryBatchAsync([CreateMessage(1, DateTime.UtcNow)], CancellationToken.None));
+
+        producer.Produced.ShouldBeEmpty();
+        producer.TransactionCalls.ShouldBeEmpty();
     }
 
     private static OutboxPublisher CreatePublisher(
@@ -439,62 +481,5 @@ public sealed class PartitionRecoveryAndMaintenanceTests
 
             return Task.FromResult(DropResult);
         }
-    }
-
-    private sealed class BeginFencingProducer(IProducer<byte[], byte[]> inner) : IProducer<byte[], byte[]>
-    {
-        public int AbortCalls { get; private set; }
-
-        public Handle Handle => inner.Handle;
-
-        public string Name => inner.Name;
-
-        public void BeginTransaction() =>
-            throw new KafkaException(new Error(ErrorCode.ProducerFenced));
-
-        public void AbortTransaction(TimeSpan timeout)
-        {
-            AbortCalls++;
-            inner.AbortTransaction(timeout);
-        }
-
-        public void AbortTransaction()
-        {
-            AbortCalls++;
-            inner.AbortTransaction();
-        }
-
-        public void CommitTransaction(TimeSpan timeout) => inner.CommitTransaction(timeout);
-
-        public void CommitTransaction() => inner.CommitTransaction();
-
-        public void InitTransactions(TimeSpan timeout) => inner.InitTransactions(timeout);
-
-        public void SendOffsetsToTransaction(IEnumerable<TopicPartitionOffset> offsets, IConsumerGroupMetadata groupMetadata, TimeSpan timeout) =>
-            inner.SendOffsetsToTransaction(offsets, groupMetadata, timeout);
-
-        public int AddBrokers(string brokers) => inner.AddBrokers(brokers);
-
-        public void SetSaslCredentials(string username, string password) => inner.SetSaslCredentials(username, password);
-
-        public void Dispose() => inner.Dispose();
-
-        public int Flush(TimeSpan timeout) => inner.Flush(timeout);
-
-        public void Flush(CancellationToken cancellationToken = default) => inner.Flush(cancellationToken);
-
-        public int Poll(TimeSpan timeout) => inner.Poll(timeout);
-
-        public void Produce(string topic, Message<byte[], byte[]> message, Action<DeliveryReport<byte[], byte[]>>? deliveryHandler = null) =>
-            inner.Produce(topic, message, deliveryHandler);
-
-        public void Produce(TopicPartition topicPartition, Message<byte[], byte[]> message, Action<DeliveryReport<byte[], byte[]>>? deliveryHandler = null) =>
-            inner.Produce(topicPartition, message, deliveryHandler);
-
-        public Task<DeliveryResult<byte[], byte[]>> ProduceAsync(string topic, Message<byte[], byte[]> message, CancellationToken cancellationToken = default) =>
-            inner.ProduceAsync(topic, message, cancellationToken);
-
-        public Task<DeliveryResult<byte[], byte[]>> ProduceAsync(TopicPartition topicPartition, Message<byte[], byte[]> message, CancellationToken cancellationToken = default) =>
-            inner.ProduceAsync(topicPartition, message, cancellationToken);
     }
 }

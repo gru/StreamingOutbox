@@ -16,7 +16,7 @@
 
 - `src/CdcOutbox.Core/Redundancy/LeadershipArbiter.cs` — единственный hosted-сервис; контрольная consumer group `cdc-outbox-<slot>` на `cdc-checkpoints`; session 15 с / poll 1 с всегда.
 - `src/CdcOutbox.Core/Redundancy/LeadershipCoordinator.cs` — машина состояний: назначение партиции → `RegisterFailover` → `InitTransactions` **только** при лидерстве → стартовые проверки → цикл доставки в собственном DI-скоупе → `is_active=1`; кто создаёт и dispose'ит скоуп.
-- `src/CdcOutbox.Core/Redundancy/Fencing.cs` — распознавание `ProducerFenced`/`InvalidProducerEpoch`/`InvalidProducerIdMapping`: в .NET-клиенте это всё `KafkaException` без отдельного типа, матчинг по кодам — самое хрупкое место.
+- `src/CdcOutbox.Core/Redundancy/Fencing.cs` — распознавание fencing-ошибок клиента по коду: `Local_Fenced` (им клиент отвечает на реальный fencing) и брокерские `ProducerFenced`/`InvalidProducerEpoch`/`InvalidProducerIdMapping`; в .NET-клиенте это всё `KafkaException` без отдельного типа, матчинг по кодам — самое хрупкое место. Проверяется интеграционными тестами на реальном fencing (`FencingTests`, `TransactionalProducerTests`); контракт — AGENTS.md «Версии и контракты» → «Fencing-ошибки клиента».
 - Пути выхода: отзыв партиций vs терминальная ошибка vs восстановимая с backoff — три разные судьбы хоста.
 
 ## 3. Ядро конвейера

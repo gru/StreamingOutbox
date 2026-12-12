@@ -14,8 +14,10 @@ internal static class Fencing
     /// <returns>true, если продюсер заблокирован fencing.</returns>
     internal static bool IsFenced(Exception exception) => exception switch
     {
+        // Local_Fenced — код клиента; остальные — брокерские коды fencing
         KafkaException kafkaException => kafkaException.Error.Code
-            is ErrorCode.ProducerFenced
+            is ErrorCode.Local_Fenced
+            or ErrorCode.ProducerFenced
             or ErrorCode.InvalidProducerEpoch
             or ErrorCode.InvalidProducerIdMapping,
         _ => false,

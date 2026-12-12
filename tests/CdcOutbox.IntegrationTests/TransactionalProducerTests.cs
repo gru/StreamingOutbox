@@ -1,5 +1,6 @@
 using CdcOutbox.Core.Configuration;
 using CdcOutbox.Core.Kafka;
+using CdcOutbox.Core.Redundancy;
 using Confluent.Kafka;
 using Shouldly;
 using Xunit;
@@ -51,7 +52,11 @@ public sealed class TransactionalProducerTests(IntegrationFixture fixture)
             using var second = BuildProducer();
             second.InitTransactions(TimeSpan.FromSeconds(30));
 
-            Should.Throw<KafkaException>(() => first.CommitTransaction(TimeSpan.FromSeconds(30)));
+            // fencing открытой транзакции: код реального клиента распознаётся сервисом
+            var fenced = Should.Throw<KafkaException>(() => first.CommitTransaction(TimeSpan.FromSeconds(30)));
+            fenced.Error.Code.ShouldBe(ErrorCode.Local_Fenced);
+            Fencing.IsFenced(fenced).ShouldBeTrue();
+            Fencing.IsFenced(Should.Throw<KafkaException>(() => first.BeginTransaction())).ShouldBeTrue();
         }
         finally
         {

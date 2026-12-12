@@ -117,12 +117,14 @@ public sealed class LeadershipCoordinatorTests
         harness.Coordinator.IsLeading.ShouldBeFalse();
     }
 
-    [Fact]
-    public async Task FencedDelivery_StopsTerm_KeepsHostAlive()
+    [Theory]
+    [InlineData(ErrorCode.Local_Fenced)]
+    [InlineData(ErrorCode.ProducerFenced)]
+    public async Task FencedDelivery_StopsTerm_KeepsHostAlive(ErrorCode code)
     {
         var harness = new Harness(
             messages: [CreateMessage(0x100)],
-            onCommit: static () => new KafkaException(new Error(ErrorCode.ProducerFenced)));
+            onCommit: () => new KafkaException(new Error(code)));
         harness.Coordinator.HandlePartitionsAssigned(Partitions(), CancellationToken.None);
         await TestWait.WaitForAsync(() => harness.Coordinator.IsLeading, TimeSpan.FromSeconds(10));
 
@@ -213,12 +215,15 @@ public sealed class LeadershipCoordinatorTests
         harness.Coordinator.HandlePartitionsRevoked();
     }
 
-    [Fact]
-    public async Task InitTransactionsFenced_ReturnsToStandby_WithoutFatal()
+    [Theory]
+    [InlineData(ErrorCode.Local_Fenced)]
+    [InlineData(ErrorCode.ProducerFenced)]
+    public async Task InitTransactionsFenced_ReturnsToStandby_WithoutFatal(ErrorCode code)
     {
-        var harness = new Harness(onInit: static () => new KafkaException(new Error(ErrorCode.ProducerFenced)));
+        var harness = new Harness(onInit: () => new KafkaException(new Error(code)));
         harness.Coordinator.HandlePartitionsAssigned(Partitions(), CancellationToken.None);
-        await Task.Delay(500);
+        // дольше паузы повтора: восстановления с новым продюсером быть не должно
+        await Task.Delay(TimeSpan.FromSeconds(3));
 
         harness.Coordinator.IsLeading.ShouldBeFalse();
         harness.Coordinator.Fatal.IsCompleted.ShouldBeFalse();

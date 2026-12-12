@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using CdcOutbox.Core.Configuration;
 using CdcOutbox.Core.Processing;
+using CdcOutbox.Core.Redundancy;
 using CdcOutbox.Core.Replication;
 using Confluent.Kafka;
 using Microsoft.Extensions.Logging;
@@ -178,10 +179,10 @@ public sealed class CheckpointStore(
         {
             producer.AbortTransaction(OutboxProducerConfig.TransactionOperationTimeout);
         }
-        catch (Exception exception)
+        catch (Exception exception) when (!Fencing.IsFenced(exception))
         {
-            // откат у заблокированного fencing/останавливаемого продюсера может не выполниться —
-            // запись не зафиксирована, ошибка первопричины важнее
+            // fencing отката пробрасывается вызывающему; прочий неудачный откат не важнее
+            // ошибки первопричины — запись не зафиксирована
             logger.LogDebug(exception, "Откат незакрытой транзакции checkpoint не выполнен.");
         }
     }
