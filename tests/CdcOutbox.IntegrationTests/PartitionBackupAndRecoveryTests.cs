@@ -5,6 +5,7 @@ using CdcOutbox.Core.Kafka;
 using CdcOutbox.Core.Metrics;
 using CdcOutbox.Core.Partitions;
 using CdcOutbox.Core.Processing;
+using CdcOutbox.Core.Redundancy;
 using CdcOutbox.Core.Replication;
 using Confluent.Kafka;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -577,8 +578,9 @@ public sealed class PartitionBackupAndRecoveryTests(IntegrationFixture fixture)
                     new CheckpointState(highPrePitrCheckpoint, currentSysId, currentTimeline),
                     CancellationToken.None);
 
-                // Первая попытка фиксирует маркер 0/1, создаёт слот A (< C), коммитит 1-ю пачку и падает на 2-й пачке
-                await Should.ThrowAsync<KafkaException>(
+                // Первая попытка фиксирует маркер 0/1, создаёт слот A (< C), коммитит 1-ю пачку
+                // и падает на 2-й пачке: отказ begin без fencing — продюсер непригоден, срок перезапускается
+                await Should.ThrowAsync<ProducerRecoveryRequiredException>(
                     () => interruptedTerm.StartupChecks.RunAllAsync(CancellationToken.None));
 
                 var createdSlotLsn = await slotProvisioner.GetConfirmedFlushAsync(CancellationToken.None);
@@ -696,6 +698,82 @@ public sealed class PartitionBackupAndRecoveryTests(IntegrationFixture fixture)
                     () => walOnlyTerm.Processor.RunAsync(cts2.Token));
                 timelineFailure.Message.ShouldContain("timeline");
             }
+        }
+        finally
+        {
+            await fixture.ExecuteAsync(
+                $"DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = '{slotName}') " +
+                $"THEN PERFORM pg_drop_replication_slot('{slotName}'); END IF; END $$;");
+        }
+    }
+
+    [Fact]
+    public async Task WalOnlyMode_AcceptingSlotPosition_FencedProducer_ReturnsLeadershipLost()
+    {
+        await EnsureRolesAndScriptsAsync();
+
+        var (replConnString, _) = BuildRoleConnectionStrings();
+        var slotName = IntegrationFixture.NewName();
+        var checkpointTopic = IntegrationFixture.NewName();
+        var prefix = $"obx_{Guid.NewGuid():N}";
+
+        await fixture.CreateTopicAsync(checkpointTopic, partitions: 1);
+
+        var replPostgres = Options.Create(new PostgresOptions { ConnectionString = replConnString });
+        var replicationOptions = fixture.BuildOptions<ReplicationOptions>(
+            ReplicationOptions.ConfigurationSection,
+            ("CdcOutbox:Replication:SlotName", slotName),
+            ("CdcOutbox:Replication:PublicationName", "outbox_wal_publication"));
+        var storageOptions = fixture.BuildOptions<OutboxStorageOptions>(
+            OutboxStorageOptions.ConfigurationSection,
+            ("CdcOutbox:Storage:WalMessagePrefix", prefix));
+        var kafkaOptions = fixture.BuildOptions<KafkaOptions>(
+            KafkaOptions.ConfigurationSection,
+            ("CdcOutbox:Kafka:CheckpointTopic", checkpointTopic));
+        var processorOptions = Options.Create(new ProcessorOptions
+        {
+            BatchSize = 50,
+            CheckpointIntervalSeconds = 1,
+            HeartbeatIntervalSeconds = 10,
+            RetryDelaySeconds = 1,
+            FinalCheckpointWaitSeconds = 5,
+        });
+        var walOnlyPartitions = Options.Create(new PartitionOptions { Enabled = false });
+
+        var slotProvisioner = new OutboxSlotProvisioner(
+            replPostgres,
+            replicationOptions,
+            NullLogger<OutboxSlotProvisioner>.Instance);
+        var (currentSysId, currentTimeline) = await slotProvisioner.GetPrimaryIdentityAsync(CancellationToken.None);
+
+        try
+        {
+            // слот уходит вперёд при отставшем checkpoint: старт принимает позицию слота как checkpoint
+            await slotProvisioner.EnsureAsync(CancellationToken.None);
+            var checkpointLsn = (await slotProvisioner.GetConfirmedFlushAsync(CancellationToken.None))!.Value;
+            await fixture.ExecuteAsync("SELECT pg_logical_emit_message(true, 'fencing-probe', 'x')");
+            await fixture.ExecuteAsync("SELECT pg_replication_slot_advance($1, pg_current_wal_lsn())", slotName);
+
+            await using var term = CreatePipelineTerm(
+                replPostgres,
+                replicationOptions,
+                storageOptions,
+                kafkaOptions,
+                processorOptions,
+                walOnlyPartitions,
+                slotName);
+            await term.CheckpointStore.SaveTransactionAsync(
+                new CheckpointState(checkpointLsn, currentSysId, currentTimeline),
+                CancellationToken.None);
+
+            // параллельный лидер инициализировался с тем же transactional.id: продюсер срока заблокирован
+            using var newer = new ProducerBuilder<byte[], byte[]>(OutboxProducerConfig.Build(kafkaOptions.Value, slotName)).Build();
+            newer.InitTransactions(TimeSpan.FromSeconds(30));
+
+            var exception = await Should.ThrowAsync<LeadershipLostException>(
+                () => term.StartupChecks.RunAllAsync(CancellationToken.None));
+
+            Fencing.IsFenced(exception.InnerException!).ShouldBeTrue();
         }
         finally
         {
@@ -1376,11 +1454,12 @@ public sealed class PartitionBackupAndRecoveryTests(IntegrationFixture fixture)
 
         public string Name => inner.Name;
 
+        // как реальный клиент при незавершённом откате — следующий begin отклоняется бессрочно
         public void BeginTransaction()
         {
             if (Interlocked.Increment(ref _beginCalls) == failingCall)
             {
-                throw new KafkaException(new Error(ErrorCode.Local_Transport));
+                throw new KafkaException(new Error(ErrorCode.Local_State, "Operation not valid in state BeginAbort"));
             }
 
             inner.BeginTransaction();

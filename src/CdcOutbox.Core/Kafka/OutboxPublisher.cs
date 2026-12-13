@@ -48,6 +48,7 @@ public sealed class OutboxPublisher(
         var retry = new Queue<OutboxMessage>();
         var publishBackoff = new RetryBackoff(_retryDelay, _maxRetryDelay);
         var checkpointBackoff = new RetryBackoff(_retryDelay, _maxRetryDelay);
+        var producerUsable = true;
         try
         {
             while (!cancellationToken.IsCancellationRequested)
@@ -64,6 +65,15 @@ public sealed class OutboxPublisher(
                 catch (LeadershipLostException)
                 {
                     // сработал fencing продюсера: ретраи бессмысленны, доставка останавливается
+                    producerUsable = false;
+                    throw;
+                }
+                catch (ProducerRecoveryRequiredException exception)
+                {
+                    // продюсер непригоден: повторять на нём нечего, финальный checkpoint невозможен
+                    producerUsable = false;
+                    metrics.RegisterError();
+                    logger.LogError(exception.TransactionError ?? exception, "Публикация остановлена: {Reason}", exception.Message);
                     throw;
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -95,7 +105,10 @@ public sealed class OutboxPublisher(
         }
         finally
         {
-            await SaveFinalCheckpointAsync();
+            if (producerUsable)
+            {
+                await SaveFinalCheckpointAsync();
+            }
         }
     }
 
@@ -126,16 +139,7 @@ public sealed class OutboxPublisher(
             return 0;
         }
 
-        try
-        {
-            producer.BeginTransaction();
-        }
-        catch (Exception exception) when (Fencing.IsFenced(exception))
-        {
-            throw new LeadershipLostException(
-                "Открытие транзакции публикации пачки восстановления отклонено: сработал fencing продюсера — лидерство потеряно.",
-                exception);
-        }
+        OpenTransaction("Открытие транзакции публикации пачки восстановления отклонено: сработал fencing продюсера — лидерство потеряно.");
 
         var pendingDecremented = new bool[batch.Count];
         var latencies = new double[batch.Count];
@@ -188,18 +192,16 @@ public sealed class OutboxPublisher(
 
             producer.CommitTransaction(OutboxProducerConfig.TransactionOperationTimeout);
         }
-        catch (Exception exception) when (Fencing.IsFenced(exception))
+        catch (Exception exception)
         {
             ReleasePendingCounters(batch, pendingDecremented);
-            TryAbortTransaction();
-            throw new LeadershipLostException(
-                "Публикация пачки восстановления отклонена: сработал fencing продюсера — лидерство потеряно.",
-                exception);
-        }
-        catch (Exception)
-        {
-            ReleasePendingCounters(batch, pendingDecremented);
-            TryAbortTransaction();
+            if (TryAbortAndFindFencing(exception) is { } fenced)
+            {
+                throw new LeadershipLostException(
+                    "Публикация пачки восстановления отклонена: сработал fencing продюсера — лидерство потеряно.",
+                    fenced);
+            }
+
             throw;
         }
 
@@ -313,7 +315,17 @@ public sealed class OutboxPublisher(
         }
 
         var failed = new List<OutboxMessage>();
-        producer.BeginTransaction();
+        try
+        {
+            OpenTransaction("Открытие транзакции публикации отклонено: сработал fencing продюсера — лидерство потеряно.");
+        }
+        catch
+        {
+            // транзакция не открыта: батч возвращается в очередь повторов
+            EnqueueAll(batch, retry);
+            throw;
+        }
+
         ulong? deliveredLsn = null;
         var allDelivered = true;
         var checkpointPlanned = false;
@@ -402,19 +414,18 @@ public sealed class OutboxPublisher(
 
             producer.CommitTransaction(OutboxProducerConfig.TransactionOperationTimeout);
         }
-        catch (Exception exception) when (Fencing.IsFenced(exception))
+        catch (Exception exception)
         {
+            // commit не прошёл — фиксации нет, весь батч повторяется;
+            // fencing — в ошибке транзакции или в откате — потеря лидерства
             EnqueueAll(batch, retry);
-            TryAbortTransaction();
-            throw new LeadershipLostException(
-                "Транзакция публикации отклонена: сработал fencing продюсера — лидерство потеряно.",
-                exception);
-        }
-        catch (Exception)
-        {
-            // commit не прошёл — фиксации нет, весь батч повторяется
-            EnqueueAll(batch, retry);
-            TryAbortTransaction();
+            if (TryAbortAndFindFencing(exception) is { } fenced)
+            {
+                throw new LeadershipLostException(
+                    "Транзакция публикации отклонена: сработал fencing продюсера — лидерство потеряно.",
+                    fenced);
+            }
+
             throw;
         }
 
@@ -512,6 +523,12 @@ public sealed class OutboxPublisher(
         {
             await checkpointStore.SaveTransactionAsync(state, cancellationToken);
         }
+        catch (ProducerRecoveryRequiredException)
+        {
+            // продюсер непригоден: повтор по каденсу бессмыслен
+            metrics.RegisterCheckpointError();
+            throw;
+        }
         catch (Exception exception) when (Fencing.IsFenced(exception))
         {
             throw new LeadershipLostException(
@@ -581,18 +598,62 @@ public sealed class OutboxPublisher(
         }
     }
 
-    private void TryAbortTransaction()
+    /// <summary>
+    /// Открыть транзакцию публикации: fencing — потеря лидерства, прочий отказ — непригодность продюсера.
+    /// </summary>
+    /// <param name="fencedMessage">Сообщение потери лидерства.</param>
+    /// <exception cref="LeadershipLostException">Сработал fencing продюсера.</exception>
+    /// <exception cref="ProducerRecoveryRequiredException">Отказ без fencing.</exception>
+    private void OpenTransaction(string fencedMessage)
+    {
+        try
+        {
+            producer.BeginTransaction();
+        }
+        catch (Exception exception)
+        {
+            if (Fencing.IsFenced(exception))
+            {
+                throw new LeadershipLostException(fencedMessage, exception);
+            }
+
+            // отказ без fencing: продюсер непригоден
+            throw new ProducerRecoveryRequiredException("Открытие транзакции публикации отклонено без fencing.", exception);
+        }
+    }
+
+    /// <summary>
+    /// Откатить незакрытую транзакцию публикации; результат — ошибка fencing транзакции или отката (null — fencing нет).
+    /// </summary>
+    /// <param name="transactionError">Сбой транзакции.</param>
+    /// <returns>Ошибка fencing транзакции или отката; null — fencing нет.</returns>
+    /// <exception cref="ProducerRecoveryRequiredException">Откат не завершился без fencing при сбое транзакции без fencing.</exception>
+    private Exception? TryAbortAndFindFencing(Exception transactionError)
     {
         try
         {
             producer.AbortTransaction(OutboxProducerConfig.TransactionOperationTimeout);
         }
+        catch (Exception exception) when (Fencing.IsFenced(exception))
+        {
+            return exception;
+        }
+        catch (Exception exception) when (!Fencing.IsFenced(transactionError))
+        {
+            // откат не завершился: продюсер непригоден
+            logger.LogError(exception, "Откат незакрытой транзакции публикации не завершён.");
+            throw new ProducerRecoveryRequiredException(
+                "Откат незакрытой транзакции публикации не завершён.",
+                exception,
+                transactionError);
+        }
         catch (Exception exception)
         {
-            // откат у заблокированного fencing/отказавшего продюсера может не выполниться —
-            // транзакция не зафиксирована, причина важнее
+            // транзакция упала по fencing: неудачный откат причины не меняет
             logger.LogDebug(exception, "Откат незакрытой транзакции публикации не выполнен.");
         }
+
+        return Fencing.IsFenced(transactionError) ? transactionError : null;
     }
 
     private void ProduceMessage(PendingMessage pending, CancellationToken cancellationToken)

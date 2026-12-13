@@ -21,6 +21,16 @@ internal sealed class FakeProducer(Func<Message<byte[], byte[]>, int, Task<Deliv
     public Func<Exception?>? OnCommit { get; set; }
 
     /// <summary>
+    /// Фабрика исключения BeginTransaction (имитация fencing при открытии транзакции).
+    /// </summary>
+    public Func<Exception?>? OnBegin { get; set; }
+
+    /// <summary>
+    /// Фабрика исключения AbortTransaction (имитация fencing при откате транзакции).
+    /// </summary>
+    public Func<Exception?>? OnAbort { get; set; }
+
+    /// <summary>
     /// Фабрика исключения InitTransactions (имитация fencing при инициализации).
     /// </summary>
     public Func<Exception?>? OnInitTransactions { get; set; }
@@ -120,6 +130,11 @@ internal sealed class FakeProducer(Func<Message<byte[], byte[]>, int, Task<Deliv
 
     void IProducer<byte[], byte[]>.BeginTransaction()
     {
+        if (OnBegin?.Invoke() is { } beginFailure)
+        {
+            throw beginFailure;
+        }
+
         RecordCall("begin");
     }
 
@@ -144,11 +159,19 @@ internal sealed class FakeProducer(Func<Message<byte[], byte[]>, int, Task<Deliv
     void IProducer<byte[], byte[]>.AbortTransaction(TimeSpan timeout)
     {
         RecordCall("abort");
+        if (OnAbort?.Invoke() is { } abortFailure)
+        {
+            throw abortFailure;
+        }
     }
 
     void IProducer<byte[], byte[]>.AbortTransaction()
     {
         RecordCall("abort");
+        if (OnAbort?.Invoke() is { } abortFailure)
+        {
+            throw abortFailure;
+        }
     }
 
     void IProducer<byte[], byte[]>.SendOffsetsToTransaction(

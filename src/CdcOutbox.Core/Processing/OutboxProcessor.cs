@@ -127,7 +127,12 @@ public sealed class OutboxProcessor(
             }
             catch (LeadershipLostException)
             {
-                // fencing наружу: координатор остановит доставку без финального сохранения
+                // fencing наружу: координатор перезапустит срок со свежим продюсером — без финального сохранения
+                throw;
+            }
+            catch (ProducerRecoveryRequiredException)
+            {
+                // продюсер непригоден: наружу — координатор перезапустит срок со свежим продюсером
                 throw;
             }
             catch (Exception exception)

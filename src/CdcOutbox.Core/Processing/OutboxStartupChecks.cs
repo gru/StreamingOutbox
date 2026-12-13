@@ -2,6 +2,7 @@ using CdcOutbox.Core.Configuration;
 using CdcOutbox.Core.Kafka;
 using CdcOutbox.Core.Metrics;
 using CdcOutbox.Core.Partitions;
+using CdcOutbox.Core.Redundancy;
 using CdcOutbox.Core.Replication;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -270,9 +271,19 @@ public sealed class OutboxStartupChecks(
                 "Слот исчез при согласовании — confirmed_flush недоступен для принятия позиции слота как checkpoint.");
         }
 
-        await checkpointStore.SaveTransactionAsync(
-            new CheckpointState(slotLsn, currentSystemIdentifier, currentTimeline),
-            cancellationToken);
+        try
+        {
+            await checkpointStore.SaveTransactionAsync(
+                new CheckpointState(slotLsn, currentSystemIdentifier, currentTimeline),
+                cancellationToken);
+        }
+        catch (Exception exception) when (Fencing.IsFenced(exception))
+        {
+            throw new LeadershipLostException(
+                "Принятие позиции слота как checkpoint отклонено: сработал fencing продюсера — лидерство потеряно.",
+                exception);
+        }
+
         metrics.RegisterCheckpointSkip();
         logger.LogWarning(
             "Checkpoint {CheckpointLsn} позади confirmed_flush слота на {DiffBytes} байт — позиция слота {FlushLsn} " +

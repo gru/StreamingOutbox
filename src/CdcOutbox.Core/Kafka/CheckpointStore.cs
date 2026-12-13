@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using CdcOutbox.Core.Configuration;
 using CdcOutbox.Core.Processing;
+using CdcOutbox.Core.Redundancy;
 using CdcOutbox.Core.Replication;
 using Confluent.Kafka;
 using Microsoft.Extensions.Logging;
@@ -62,17 +63,27 @@ public sealed class CheckpointStore(
     /// <param name="state">Состояние контрольной точки.</param>
     /// <param name="cancellationToken">Токен остановки.</param>
     /// <returns>Задача сохранения.</returns>
+    /// <exception cref="ProducerRecoveryRequiredException">Транзакция не открыта без fencing либо откат не завершился без fencing при сбое транзакции без fencing.</exception>
     public async Task SaveTransactionAsync(CheckpointState state, CancellationToken cancellationToken)
     {
-        producer.BeginTransaction();
+        try
+        {
+            producer.BeginTransaction();
+        }
+        catch (Exception exception) when (!Fencing.IsFenced(exception))
+        {
+            // отказ без fencing: продюсер непригоден
+            throw new ProducerRecoveryRequiredException("Открытие транзакции checkpoint отклонено без fencing.", exception);
+        }
+
         try
         {
             await ProduceInTransactionAsync(state, cancellationToken);
             producer.CommitTransaction(OutboxProducerConfig.TransactionOperationTimeout);
         }
-        catch (Exception)
+        catch (Exception exception)
         {
-            TryAbort();
+            TryAbort(exception);
             throw;
         }
 
@@ -172,16 +183,29 @@ public sealed class CheckpointStore(
         return new CheckpointState(lsn, systemIdentifier, timeline);
     }
 
-    private void TryAbort()
+    /// <summary>
+    /// Откатить незакрытую транзакцию checkpoint; fencing пробрасывается вызывающему.
+    /// </summary>
+    /// <param name="transactionError">Сбой транзакции checkpoint.</param>
+    /// <exception cref="ProducerRecoveryRequiredException">Откат не завершился без fencing при сбое транзакции без fencing.</exception>
+    private void TryAbort(Exception transactionError)
     {
         try
         {
             producer.AbortTransaction(OutboxProducerConfig.TransactionOperationTimeout);
         }
-        catch (Exception exception)
+        catch (Exception exception) when (!Fencing.IsFenced(exception) && !Fencing.IsFenced(transactionError))
         {
-            // откат у заблокированного fencing/останавливаемого продюсера может не выполниться —
-            // запись не зафиксирована, ошибка первопричины важнее
+            // откат не завершился: продюсер непригоден
+            logger.LogError(exception, "Откат незакрытой транзакции checkpoint не завершён.");
+            throw new ProducerRecoveryRequiredException(
+                "Откат незакрытой транзакции checkpoint не завершён.",
+                exception,
+                transactionError);
+        }
+        catch (Exception exception) when (Fencing.IsFenced(transactionError))
+        {
+            // транзакция упала по fencing: неудачный откат не подменяет её причину
             logger.LogDebug(exception, "Откат незакрытой транзакции checkpoint не выполнен.");
         }
     }

@@ -16,8 +16,9 @@
 
 - `src/CdcOutbox.Core/Redundancy/LeadershipArbiter.cs` — единственный hosted-сервис; контрольная consumer group `cdc-outbox-<slot>` на `cdc-checkpoints`; session 15 с / poll 1 с всегда.
 - `src/CdcOutbox.Core/Redundancy/LeadershipCoordinator.cs` — машина состояний: назначение партиции → `RegisterFailover` → `InitTransactions` **только** при лидерстве → стартовые проверки → цикл доставки в собственном DI-скоупе → `is_active=1`; кто создаёт и dispose'ит скоуп.
-- `src/CdcOutbox.Core/Redundancy/Fencing.cs` — распознавание `ProducerFenced`/`InvalidProducerEpoch`/`InvalidProducerIdMapping`: в .NET-клиенте это всё `KafkaException` без отдельного типа, матчинг по кодам — самое хрупкое место.
-- Пути выхода: отзыв партиций vs терминальная ошибка vs восстановимая с backoff — три разные судьбы хоста.
+- `src/CdcOutbox.Core/Redundancy/Fencing.cs` — распознавание fencing-ошибок клиента по коду: `Local_Fenced` (им клиент отвечает на реальный fencing) и брокерские `ProducerFenced`/`InvalidProducerEpoch`/`InvalidProducerIdMapping`; в .NET-клиенте это всё `KafkaException` без отдельного типа, матчинг по кодам — самое хрупкое место. Проверяется интеграционными тестами на реальном fencing (`FencingTests`, `TransactionalProducerTests`); контракт — AGENTS.md «Версии и контракты» → «Fencing-ошибки клиента».
+- Пути выхода: отзыв партиций vs терминальная ошибка vs восстановимая с backoff — три разные судьбы хоста. Четвёртый — перезапуск срока с удержанием лидерства и свежим скоупом: `SlotRecoveryRequiredException` (слот), `ProducerRecoveryRequiredException` (продюсер непригоден: незавершённый откат или отказ открытия транзакции без fencing) и `LeadershipLostException` в цикле доставки, пока партиция контрольной группы удерживается (после отзыва — standby; на старте срока — standby без перезапуска) — контракт в AGENTS.md «Fencing-ошибки клиента».
+- Терминальная ошибка среды на старте срока: `InitTransactions` отклонён с `InvalidTransactionTimeout` — вычисленный `transaction.timeout.ms` выше `transaction.max.timeout.ms` окружения; `StartupCheckException` → `Fatal`, без повторов — контракт в AGENTS.md «Fencing-ошибки клиента» → «Предел таймаута транзакции окружения».
 
 ## 3. Ядро конвейера
 
@@ -36,10 +37,10 @@
 
 Порядок: `OutboxPublisher` → `OutboxProducerConfig` → `CheckpointStore` → `LsnText`.
 
-- `src/CdcOutbox.Core/Kafka/OutboxPublisher.cs` — батч ≤ `BatchSize`, один батч in-flight; delivery-репорт — момент метрик; провал → упорядоченная in-memory retry-очередь, дренируется первой; headers — JSON-объект строк; битые → пропуск через `MalformedMessageHandler` до открытия транзакции (сообщение, нёсшее LSN своей транзакции, становится маркером позиции).
+- `src/CdcOutbox.Core/Kafka/OutboxPublisher.cs` — батч ≤ `BatchSize`, один батч in-flight; delivery-репорт — момент метрик; провал → упорядоченная in-memory retry-очередь, дренируется первой; headers — JSON-объект строк; битые → пропуск через `MalformedMessageHandler` до открытия транзакции (сообщение, нёсшее LSN своей транзакции, становится маркером позиции); отказ `BeginTransaction` без fencing и неудачный откат без fencing — `ProducerRecoveryRequiredException` (в простое и в финальном сохранении — тоже).
 - Единый последовательный цикл транзакций: `BeginTransaction` → produce → delivery-репорты → (каденс истёк) checkpoint-запись в той же транзакции → `Commit`; частичный сбой — доставленная часть commit'ится, водяной знак — до первого сбоя. Heartbeat — через тот же цикл без produce: считается доставленным; батч только из heartbeat'ов при неистёкшем каденсе Kafka-транзакцию не открывает — позицию записывает checkpoint-only транзакция простоя.
-- `src/CdcOutbox.Core/Kafka/OutboxProducerConfig.cs` — `transactional.id = cdc-outbox-<slot>`, `transaction.timeout.ms = DeliveryTimeoutMs + 60 000`, `HeartbeatIntervalMs = SessionTimeoutMs / 3`, mTLS из X509Store по thumbprint.
-- `src/CdcOutbox.Core/Kafka/CheckpointStore.cs` — ключ = слот, партиция 0; `ReadLatest` — assign-only консюмер с `read_committed`: записи прерванных транзакций невидимы.
+- `src/CdcOutbox.Core/Kafka/OutboxProducerConfig.cs` — `transactional.id = cdc-outbox-<slot>`, `transaction.timeout.ms = 2 × DeliveryTimeoutMs + 180 000` (бюджет худшего случая батча плюс запас), `HeartbeatIntervalMs = SessionTimeoutMs / 3`, mTLS из X509Store по thumbprint.
+- `src/CdcOutbox.Core/Kafka/CheckpointStore.cs` — ключ = слот, партиция 0; `ReadLatest` — assign-only консюмер с `read_committed`: записи прерванных транзакций невидимы; отказ `BeginTransaction` без fencing и неудачный откат без fencing в `SaveTransactionAsync` — `ProducerRecoveryRequiredException`, fencing уходит вызывающему сырым.
 - `src/CdcOutbox.Core/Replication/LsnText.cs` — Format/TryParse «X/Y».
 
 ## 5. Жизненный цикл старта

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using CdcOutbox.Core.Configuration;
+using CdcOutbox.Core.Kafka;
 using CdcOutbox.Core.Metrics;
 using CdcOutbox.Core.Processing;
 using Confluent.Kafka;
@@ -18,6 +19,7 @@ namespace CdcOutbox.Core.Redundancy;
 public sealed class LeadershipCoordinator(
     IServiceScopeFactory scopeFactory,
     IOptions<ProcessorOptions> processorOptions,
+    IOptions<KafkaOptions> kafkaOptions,
     OutboxMetrics metrics,
     ILogger<LeadershipCoordinator> logger)
 {
@@ -29,6 +31,7 @@ public sealed class LeadershipCoordinator(
     private readonly RetryBackoff _recoveryBackoff = new(
         TimeSpan.FromSeconds(processorOptions.Value.RetryDelaySeconds),
         TimeSpan.FromSeconds(processorOptions.Value.MaxRetryDelaySeconds));
+    private readonly int _transactionTimeoutMs = OutboxProducerConfig.BuildTransactionTimeoutMs(kafkaOptions.Value);
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly TaskCompletionSource _fatal = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private AsyncServiceScope? _termScope;
@@ -243,7 +246,7 @@ public sealed class LeadershipCoordinator(
         }
     }
 
-    private static void InitScopedProducer(AsyncServiceScope scope)
+    private void InitScopedProducer(AsyncServiceScope scope)
     {
         var producer = scope.ServiceProvider.GetRequiredService<IProducer<byte[], byte[]>>();
         try
@@ -254,6 +257,14 @@ public sealed class LeadershipCoordinator(
         {
             throw new LeadershipLostException(
                 "Инициализация продюсера заблокирована fencing — параллельный лидер этой эпохи.",
+                exception);
+        }
+        catch (KafkaException exception) when (exception.Error.Code == ErrorCode.InvalidTransactionTimeout)
+        {
+            throw new StartupCheckException(
+                $"Транзакционный продюсер не работает в этом окружении: transaction.timeout.ms сервиса ({_transactionTimeoutMs}) " +
+                "превышает transaction.max.timeout.ms брокера. " +
+                $"Поднимите transaction.max.timeout.ms окружения минимум до {_transactionTimeoutMs} или снизьте CdcOutbox:Kafka:DeliveryTimeoutMs.",
                 exception);
         }
     }
@@ -278,41 +289,53 @@ public sealed class LeadershipCoordinator(
         {
             logger.LogError(
                 exception,
-                "Сработал fencing продюсера — лидерство потеряно.");
-            await StopTermAsync(delivery);
+                "Сработал fencing продюсера — перезапускаю срок лидерства со свежим продюсером, пока партиция контрольной группы удерживается.");
+            await RestartTermAsync(delivery);
         }
         catch (SlotRecoveryRequiredException exception)
         {
             logger.LogWarning(
                 exception,
                 "Обнаружена потеря, инвалидация слота или смена ветки кластера — перезапускаю срок лидерства для сверки и авто-восстановления.");
-            var termDuration = Stopwatch.GetElapsedTime(_termStartedTicks);
-            await StopTermAsync(delivery);
-            var partitions = Volatile.Read(ref _assignedPartitions);
-            if (partitions is { Count: > 0 } && !_stoppingToken.IsCancellationRequested)
-            {
-                TimeSpan restartDelay;
-                if (termDuration >= _stableSessionInterval)
-                {
-                    _recoveryBackoff.Reset();
-                    Interlocked.Exchange(ref _consecutiveRecoveryRestarts, 1);
-                    restartDelay = TimeSpan.Zero;
-                }
-                else
-                {
-                    var consecutive = Interlocked.Increment(ref _consecutiveRecoveryRestarts);
-                    restartDelay = consecutive == 1
-                        ? TimeSpan.Zero
-                        : TimeSpan.FromMilliseconds(Math.Max(_recoveryBackoff.NextDelay().TotalMilliseconds, 1));
-                }
-
-                _ = GrantAsync(partitions, _stoppingToken, countFailover: false, initialDelay: restartDelay);
-            }
+            await RestartTermAsync(delivery);
+        }
+        catch (ProducerRecoveryRequiredException exception)
+        {
+            logger.LogWarning(
+                exception,
+                "Транзакционный продюсер непригоден (незавершённый откат или отказ открытия транзакции без fencing) — перезапускаю срок лидерства со свежим продюсером.");
+            await RestartTermAsync(delivery);
         }
         catch (Exception exception)
         {
             // терминальная ошибка доставки
             _fatal.TrySetException(exception);
+        }
+    }
+
+    private async Task RestartTermAsync(Task delivery)
+    {
+        var termDuration = Stopwatch.GetElapsedTime(_termStartedTicks);
+        await StopTermAsync(delivery);
+        var partitions = Volatile.Read(ref _assignedPartitions);
+        if (partitions is { Count: > 0 } && !_stoppingToken.IsCancellationRequested)
+        {
+            TimeSpan restartDelay;
+            if (termDuration >= _stableSessionInterval)
+            {
+                _recoveryBackoff.Reset();
+                Interlocked.Exchange(ref _consecutiveRecoveryRestarts, 1);
+                restartDelay = TimeSpan.Zero;
+            }
+            else
+            {
+                var consecutive = Interlocked.Increment(ref _consecutiveRecoveryRestarts);
+                restartDelay = consecutive == 1
+                    ? TimeSpan.Zero
+                    : TimeSpan.FromMilliseconds(Math.Max(_recoveryBackoff.NextDelay().TotalMilliseconds, 1));
+            }
+
+            _ = GrantAsync(partitions, _stoppingToken, countFailover: false, initialDelay: restartDelay);
         }
     }
 
@@ -353,11 +376,15 @@ public sealed class LeadershipCoordinator(
             catch (LeadershipLostException)
             {
                 // финальное сохранение уже невозможно: неподтверждённый прогресс
-                // доставит новый лидер
+                // доставит перезапущенный срок или новый лидер
             }
             catch (SlotRecoveryRequiredException)
             {
                 // остановка срока ради перезапуска через авто-восстановление из партиций
+            }
+            catch (ProducerRecoveryRequiredException)
+            {
+                // срок и так останавливается: продюсер пересоздастся следующим сроком
             }
             catch (OperationCanceledException)
             {

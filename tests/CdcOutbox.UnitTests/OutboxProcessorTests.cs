@@ -6,6 +6,7 @@ using CdcOutbox.Core.Metrics;
 using CdcOutbox.Core.Partitions;
 using CdcOutbox.Core.Processing;
 using CdcOutbox.Core.Replication;
+using Confluent.Kafka;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -241,6 +242,30 @@ public sealed class OutboxProcessorTests
         producer.TransactionCalls.ShouldContain("commit");
         var text = await MetricsExport.ExportAsync(registry);
         text.ShouldContain("outbox_processor_sent_messages_total{slot=\"it_slot\"} 2");
+        text.ShouldContain("outbox_processor_pending_events_current{slot=\"it_slot\"} 0");
+    }
+
+    [Fact]
+    public async Task ProducerRecoveryRequired_FromPublisher_IsPropagatedNotSwallowed()
+    {
+        // последовательность реального клиента при недоступном координаторе: commit требует отката,
+        // откат не завершается — сигнал непригодности координатор получает из цикла доставки
+        var registry = new CollectorRegistry();
+        var metrics = new OutboxMetrics(registry, slotName: "it_slot");
+        var producer = new FakeProducer
+        {
+            OnCommit = static () => new KafkaTxnRequiresAbortException(new Error(ErrorCode.Local_TimedOut)),
+            OnAbort = static () => new KafkaRetriableException(new Error(ErrorCode.Local_TimedOut)),
+        };
+        var reader = new FakeSlotReader(failuresBeforeHold: 0, new[] { CreateMessage(1) });
+        var processor = CreateProcessor(reader, metrics, producer);
+        using var cts = new CancellationTokenSource();
+
+        var running = processor.RunAsync(cts.Token);
+
+        var failure = await TestAssert.AssertThrowsAsync<ProducerRecoveryRequiredException>(running);
+        failure.ShouldNotBeNull();
+        var text = await MetricsExport.ExportAsync(registry);
         text.ShouldContain("outbox_processor_pending_events_current{slot=\"it_slot\"} 0");
     }
 
