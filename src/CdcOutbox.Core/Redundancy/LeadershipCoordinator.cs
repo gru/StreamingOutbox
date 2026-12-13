@@ -19,6 +19,7 @@ namespace CdcOutbox.Core.Redundancy;
 public sealed class LeadershipCoordinator(
     IServiceScopeFactory scopeFactory,
     IOptions<ProcessorOptions> processorOptions,
+    IOptions<KafkaOptions> kafkaOptions,
     OutboxMetrics metrics,
     ILogger<LeadershipCoordinator> logger)
 {
@@ -30,6 +31,7 @@ public sealed class LeadershipCoordinator(
     private readonly RetryBackoff _recoveryBackoff = new(
         TimeSpan.FromSeconds(processorOptions.Value.RetryDelaySeconds),
         TimeSpan.FromSeconds(processorOptions.Value.MaxRetryDelaySeconds));
+    private readonly int _transactionTimeoutMs = OutboxProducerConfig.BuildTransactionTimeoutMs(kafkaOptions.Value);
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly TaskCompletionSource _fatal = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private AsyncServiceScope? _termScope;
@@ -244,7 +246,7 @@ public sealed class LeadershipCoordinator(
         }
     }
 
-    private static void InitScopedProducer(AsyncServiceScope scope)
+    private void InitScopedProducer(AsyncServiceScope scope)
     {
         var producer = scope.ServiceProvider.GetRequiredService<IProducer<byte[], byte[]>>();
         try
@@ -255,6 +257,14 @@ public sealed class LeadershipCoordinator(
         {
             throw new LeadershipLostException(
                 "Инициализация продюсера заблокирована fencing — параллельный лидер этой эпохи.",
+                exception);
+        }
+        catch (KafkaException exception) when (exception.Error.Code == ErrorCode.InvalidTransactionTimeout)
+        {
+            throw new StartupCheckException(
+                $"Транзакционный продюсер не работает в этом окружении: transaction.timeout.ms сервиса ({_transactionTimeoutMs}) " +
+                "превышает transaction.max.timeout.ms брокера. " +
+                $"Поднимите transaction.max.timeout.ms окружения минимум до {_transactionTimeoutMs} или снизьте CdcOutbox:Kafka:DeliveryTimeoutMs.",
                 exception);
         }
     }
@@ -279,8 +289,8 @@ public sealed class LeadershipCoordinator(
         {
             logger.LogError(
                 exception,
-                "Сработал fencing продюсера — лидерство потеряно.");
-            await StopTermAsync(delivery);
+                "Сработал fencing продюсера — перезапускаю срок лидерства со свежим продюсером, пока партиция контрольной группы удерживается.");
+            await RestartTermAsync(delivery);
         }
         catch (SlotRecoveryRequiredException exception)
         {
@@ -366,7 +376,7 @@ public sealed class LeadershipCoordinator(
             catch (LeadershipLostException)
             {
                 // финальное сохранение уже невозможно: неподтверждённый прогресс
-                // доставит новый лидер
+                // доставит перезапущенный срок или новый лидер
             }
             catch (SlotRecoveryRequiredException)
             {

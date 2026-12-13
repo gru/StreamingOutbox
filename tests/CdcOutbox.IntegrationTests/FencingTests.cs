@@ -49,25 +49,37 @@ public sealed class FencingTests(IntegrationFixture fixture)
     }
 
     [Fact]
-    public async Task TransactionAbortedByBrokerTimeout_AnyTransactionCallReportsFencing()
+    public async Task TransactionAbortedByBrokerTimeout_ReportsFencing_FreshProducerSameIdRecovers()
     {
         var topic = IntegrationFixture.NewName();
         await fixture.CreateTopicAsync(topic);
-        var config = OutboxProducerConfig.Build(BuildKafkaOptions(), IntegrationFixture.NewName());
+        var slotName = IntegrationFixture.NewName();
+        var config = OutboxProducerConfig.Build(BuildKafkaOptions(), slotName);
         config.TransactionTimeoutMs = BrokerTransactionTimeoutMs;
         // клиент требует message.timeout.ms не больше transaction.timeout.ms
         config.MessageTimeoutMs = BrokerTransactionTimeoutMs;
-        using var producer = new ProducerBuilder<byte[], byte[]>(config).Build();
-        producer.InitTransactions(InitTimeout);
-        producer.BeginTransaction();
-        await producer.ProduceAsync(topic, new Message<byte[], byte[]> { Value = [1] });
+        using var fenced = new ProducerBuilder<byte[], byte[]>(config).Build();
+        fenced.InitTransactions(InitTimeout);
+        fenced.BeginTransaction();
+        await fenced.ProduceAsync(topic, new Message<byte[], byte[]> { Value = [1] });
 
         // координатор прерывает просроченные транзакции периодической уборкой (по умолчанию раз в 10 с),
         // а клиент узнаёт об этом только следующим обращением к координатору: ждём таймаут, период и запас
         await Task.Delay(BrokerAbortWait);
 
-        AssertFencedByClient(Should.Throw<KafkaException>(() => producer.CommitTransaction(OperationTimeout)));
-        AssertFencedByClient(Should.Throw<KafkaException>(() => producer.BeginTransaction()));
+        AssertFencedByClient(Should.Throw<KafkaException>(() => fenced.CommitTransaction(OperationTimeout)));
+        AssertFencedByClient(Should.Throw<KafkaException>(() => fenced.BeginTransaction()));
+
+        // срок лидерства перезапускается со свежим продюсером с тем же transactional.id:
+        // инициализируется и фиксирует, запись прерванной транзакции невидима read_committed
+        using var fresh = BuildProducer(slotName);
+        fresh.InitTransactions(InitTimeout);
+        fresh.BeginTransaction();
+        await fresh.ProduceAsync(topic, new Message<byte[], byte[]> { Value = [2] });
+        fresh.CommitTransaction(OperationTimeout);
+
+        var visible = fixture.ConsumeTopic(topic, expected: 1, idleWindow: TimeSpan.FromSeconds(3));
+        visible.ShouldHaveSingleItem().Message.Value.ShouldBe([2]);
     }
 
     [Fact]

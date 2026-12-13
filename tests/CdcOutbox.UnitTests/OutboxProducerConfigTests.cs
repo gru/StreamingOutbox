@@ -45,9 +45,27 @@ public sealed class OutboxProducerConfigTests
         var config = OutboxProducerConfig.Build(kafka, "outbox_slot");
 
         config.TransactionalId.ShouldBe("cdc-outbox-outbox_slot");
-        // транзакция живёт дольше доставки батча: DeliveryTimeoutMs + запас на commit
-        config.TransactionTimeoutMs.ShouldBe(180000);
+        // худший случай батча: 2 × DeliveryTimeoutMs (события, checkpoint-запись) + commit и откат + запас
+        config.TransactionTimeoutMs.ShouldBe(420000);
         OutboxProducerConfig.BuildTransactionalId("other_slot").ShouldBe("cdc-outbox-other_slot");
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(30000)]
+    [InlineData(120000)]
+    [InlineData(300000)]
+    [InlineData(360000)]
+    public void Build_TransactionTimeout_CoversWorstCaseBatch(int deliveryTimeoutMs)
+    {
+        var kafka = new KafkaOptions { BootstrapServers = "kafka:9092", DeliveryTimeoutMs = deliveryTimeoutMs };
+        var operationMs = (int)OutboxProducerConfig.TransactionOperationTimeout.TotalMilliseconds;
+
+        var config = OutboxProducerConfig.Build(kafka, "outbox_slot");
+
+        // транзакция не переживает собственный таймаут: бюджет батча (события, checkpoint-запись, commit, откат) строго меньше
+        config.TransactionTimeoutMs!.Value.ShouldBeGreaterThan(2 * deliveryTimeoutMs + 2 * operationMs);
+        config.MessageTimeoutMs.ShouldBe(deliveryTimeoutMs);
     }
 
     [Fact]

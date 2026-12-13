@@ -145,6 +145,7 @@ DROP TABLE outbox.messages_YYYYMMDD_HH"]
   - слот отсутствует (`SQLSTATE 42704`) и живая проверка каталога (`Pooling = false`) подтверждает, что подключение идёт именно к **primary** (`pg_is_in_recovery() = false`) и слота действительно нет (на standby `42704` остаётся штатным ретраем).
   - `OutboxProcessor` бросает `SlotRecoveryRequiredException`, `LeadershipCoordinator` останавливает старый срок (закрывая `IProducer`) и перезапускает `GrantAsync(..., countFailover: false)` с `RetryBackoff` при повторяющихся сбоях — без горячего цикла и без ложного накручивания `outbox_failovers_total`;
   - тот же перезапуск срока выполняет сигнал `ProducerRecoveryRequiredException` — продюсер непригоден (отказ открытия транзакции без fencing, неудачный откат без fencing; контракт — AGENTS.md «Fencing-ошибки клиента»).
+  - тот же перезапуск срока выполняет fencing продюсера в цикле доставки (`LeadershipLostException`), пока партиция контрольной группы удерживается; после отзыва партиций экземпляр остаётся в standby (контракт — AGENTS.md «Fencing-ошибки клиента»).
 - **На старте лидера (`OutboxStartupChecks`):**
   Сначала проверяются `cdc-checkpoints` (с обязательным достижением конца партиции до таймаута), primary-статус, `publication` (`outbox_wal_publication`) и предсоздаются 48ч партиции, затем на одном закреплённом соединении (`Pooling = false`) берётся сессионный `pg_advisory_lock` на слот и `FindRecoveryReason` запускает восстановление (или первичную сверку) при любом из условий:
   1. Слот инвалидирован (`slot.IsInvalidated == true`).

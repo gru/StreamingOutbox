@@ -16,7 +16,7 @@ public static class OutboxProducerConfig
     internal static readonly TimeSpan TransactionOperationTimeout = TimeSpan.FromSeconds(60);
 
     /// <summary>
-    /// Запас transaction.timeout.ms к таймауту доставки.
+    /// Запас таймаута транзакции, мс.
     /// </summary>
     private const int TransactionTimeoutMarginMs = 60_000;
 
@@ -51,7 +51,7 @@ public static class OutboxProducerConfig
             EnableIdempotence = kafka.EnableIdempotence,
             TransactionalId = BuildTransactionalId(slotName),
             // потолок окружения — transaction.max.timeout.ms (контракт окружения)
-            TransactionTimeoutMs = kafka.DeliveryTimeoutMs + TransactionTimeoutMarginMs,
+            TransactionTimeoutMs = BuildTransactionTimeoutMs(kafka),
             BatchNumMessages = kafka.BatchNumMessages,
             LingerMs = kafka.LingerMs,
             MessageTimeoutMs = kafka.DeliveryTimeoutMs,
@@ -207,6 +207,10 @@ public static class OutboxProducerConfig
 
         return (certificate.ExportCertificatePem(), keyPem);
     }
+
+    internal static int BuildTransactionTimeoutMs(KafkaOptions kafka) => 2 * kafka.DeliveryTimeoutMs
+        + 2 * (int)TransactionOperationTimeout.TotalMilliseconds
+        + TransactionTimeoutMarginMs;
 
     private static string ExportPrivateKeyPem(X509Certificate2 certificate)
     {

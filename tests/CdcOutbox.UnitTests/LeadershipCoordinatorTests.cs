@@ -120,21 +120,94 @@ public sealed class LeadershipCoordinatorTests
     [Theory]
     [InlineData(ErrorCode.Local_Fenced)]
     [InlineData(ErrorCode.ProducerFenced)]
-    public async Task FencedDelivery_StopsTerm_KeepsHostAlive(ErrorCode code)
+    public async Task FencedDelivery_WhilePartitionHeld_RestartsTermWithFreshProducer(ErrorCode code)
     {
+        // fencing в цикле доставки при удержании партиции: параллельный лидер этой эпохи
+        // или таймаут транзакции — на заблокированном продюсере доставка не возобновить
+        var commits = 0;
         var harness = new Harness(
             messages: [CreateMessage(0x100)],
-            onCommit: () => new KafkaException(new Error(code)));
+            onCommit: () => Interlocked.Increment(ref commits) == 1
+                ? new KafkaException(new Error(code))
+                : null);
         harness.Coordinator.HandlePartitionsAssigned(Partitions(), CancellationToken.None);
-        await TestWait.WaitForAsync(() => harness.Coordinator.IsLeading, TimeSpan.FromSeconds(10));
 
-        var standby = await TestWait.WaitForAsync(() => !harness.Coordinator.IsLeading, TimeSpan.FromSeconds(15));
+        var restarted = await TestWait.WaitForAsync(
+            () => harness.Checks.Invocations >= 2 && harness.Producers.Count == 2 && harness.Producer.Produced.Count >= 2,
+            TimeSpan.FromSeconds(10));
 
-        standby.ShouldBeTrue();
+        restarted.ShouldBeTrue();
+        harness.Coordinator.IsLeading.ShouldBeTrue();
+        harness.Coordinator.Fatal.IsCompleted.ShouldBeFalse();
+        var text = await MetricsExport.ExportAsync(harness.Registry);
+        // перезапуск срока — не получение лидерства
+        text.ShouldContain("outbox_failovers_total{slot=\"it_slot\"} 1");
+        text.ShouldContain("outbox_processor_is_active{slot=\"it_slot\"} 1");
+
+        // подсчёт после остановки доставки: запись вызовов продюсера завершена
+        harness.Coordinator.HandlePartitionsRevoked();
+        // заблокированный продюсер не опрашивается повторно; новый срок — свежий продюсер и стартовые проверки
+        harness.Producers[0].TransactionCalls.ShouldBe(["init", "begin", "commit", "abort"]);
+        harness.Producers[0].Disposed.ShouldBeTrue();
+        harness.Producers[1].TransactionCalls.Count(call => call == "init").ShouldBe(1);
+        harness.Producers[1].Produced.Count(entry => entry.Topic == "orders.events").ShouldBe(1);
+        harness.Producers[1].Produced.Count(entry => entry.Topic == "cdc-checkpoints").ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task FencedDelivery_AfterRevoke_StaysInStandby_WithoutRestart()
+    {
+        // fencing приходит, когда партиция уже отозвана: перезапуска срока быть не должно
+        var commitEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseCommit = new ManualResetEventSlim();
+        var harness = new Harness(
+            messages: [CreateMessage(0x100)],
+            onCommit: () =>
+            {
+                commitEntered.TrySetResult();
+                releaseCommit.Wait(TimeSpan.FromSeconds(10));
+                return new KafkaException(new Error(ErrorCode.Local_Fenced));
+            });
+        harness.Coordinator.HandlePartitionsAssigned(Partitions(), CancellationToken.None);
+        await commitEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // отзыв блокируется до завершения цикла доставки (тот стоит в commit) — запускаем отдельно;
+        // IsLeading сбрасывается остановкой срока — после очистки назначения партиций
+        var revoke = Task.Run(() => harness.Coordinator.HandlePartitionsRevoked());
+        var stopped = await TestWait.WaitForAsync(() => !harness.Coordinator.IsLeading, TimeSpan.FromSeconds(10));
+
+        stopped.ShouldBeTrue();
+        releaseCommit.Set();
+        await revoke.WaitAsync(TimeSpan.FromSeconds(10));
+
+        harness.Producers.Count.ShouldBe(1);
+        harness.Checks.Invocations.ShouldBe(1);
+        await Task.Delay(300);
+        harness.Producers.Count.ShouldBe(1);
+        harness.Coordinator.Fatal.IsCompleted.ShouldBeFalse();
         var text = await MetricsExport.ExportAsync(harness.Registry);
         text.ShouldContain("outbox_processor_is_active{slot=\"it_slot\"} 0");
-        await Task.Delay(300);
-        harness.Coordinator.Fatal.IsCompleted.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task FencedDelivery_RepeatedRestarts_AppliesBackoffInsteadOfHotLoop()
+    {
+        // конкурирующий продюсер с тем же transactional.id (ошибка конфигурации):
+        // каждый новый срок получает fencing — перезапуски идут с backoff, без горячего цикла
+        var started = System.Diagnostics.Stopwatch.StartNew();
+        var harness = new Harness(
+            messages: [CreateMessage(0x100)],
+            retryDelaySeconds: 1,
+            onCommit: () => new KafkaException(new Error(ErrorCode.Local_Fenced)));
+        harness.Coordinator.HandlePartitionsAssigned(Partitions(), CancellationToken.None);
+        var settled = await TestWait.WaitForAsync(
+            () => harness.Checks.Invocations >= 3 && harness.Producers.Count >= 3,
+            TimeSpan.FromSeconds(10));
+
+        settled.ShouldBeTrue();
+        // 1-й перезапуск мгновенный, 2-й подряд — через RetryBackoff (~1 с), без 0 мс hot-loop
+        started.Elapsed.ShouldBeGreaterThanOrEqualTo(TimeSpan.FromMilliseconds(700));
+        harness.Coordinator.HandlePartitionsRevoked();
     }
 
     [Fact]
@@ -230,6 +303,25 @@ public sealed class LeadershipCoordinatorTests
         // fencing при инициализации — до стартовых проверок, повторов нет
         harness.Checks.Invocations.ShouldBe(0);
         harness.Producers.Count.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task InitTransactions_TransactionTimeoutAboveEnvironmentLimit_FaultsForHost_WithoutRetries()
+    {
+        var harness = new Harness(onInit: () => new KafkaException(new Error(ErrorCode.InvalidTransactionTimeout)));
+        harness.Coordinator.HandlePartitionsAssigned(Partitions(), CancellationToken.None);
+
+        var error = await TestAssert.AssertThrowsAsync<StartupCheckException>(harness.Coordinator.Fatal);
+
+        error.Message.ShouldContain("transaction.timeout.ms");
+        error.Message.ShouldContain("transaction.max.timeout.ms");
+        error.Message.ShouldContain("420000");
+        harness.Coordinator.IsLeading.ShouldBeFalse();
+        harness.Producers.ShouldHaveSingleItem().Disposed.ShouldBeTrue();
+        await Task.Delay(TimeSpan.FromSeconds(3));
+
+        harness.Producers.Count.ShouldBe(1);
+        harness.Checks.Invocations.ShouldBe(0);
     }
 
     [Fact]
@@ -426,6 +518,7 @@ public sealed class LeadershipCoordinatorTests
             Coordinator = new LeadershipCoordinator(
                 provider.GetRequiredService<IServiceScopeFactory>(),
                 processorOptions,
+                Options.Create(new KafkaOptions()),
                 Metrics,
                 NullLogger<LeadershipCoordinator>.Instance);
         }

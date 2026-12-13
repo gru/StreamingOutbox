@@ -17,6 +17,8 @@ namespace CdcOutbox.IntegrationTests;
 [Collection("integration")]
 public sealed class TransactionalProducerTests(IntegrationFixture fixture)
 {
+    private const int BrokerDefaultTransactionMaxTimeoutMs = 900_000;
+
     // один transactional.id на тест: оба экземпляра строятся от одного слота
     private readonly string _slotName = $"it-reinit-{Guid.NewGuid():N}";
 
@@ -30,6 +32,21 @@ public sealed class TransactionalProducerTests(IntegrationFixture fixture)
         // именно это роняло хост до пересоздания продюсера на каждый период лидерства
         var error = Should.Throw<KafkaException>(() => producer.InitTransactions(TimeSpan.FromSeconds(30)));
         error.Message.ShouldContain("Operation not valid in state");
+    }
+
+    [Fact]
+    public void InitTransactions_TimeoutAboveBrokerLimit_ReportsInvalidTransactionTimeout()
+    {
+        var config = OutboxProducerConfig.Build(
+            fixture.BuildOptions<KafkaOptions>(KafkaOptions.ConfigurationSection).Value,
+            _slotName);
+        config.TransactionTimeoutMs = BrokerDefaultTransactionMaxTimeoutMs + 60_000;
+
+        using var producer = new ProducerBuilder<byte[], byte[]>(config).Build();
+        var exception = Should.Throw<KafkaException>(() => producer.InitTransactions(TimeSpan.FromSeconds(30)));
+
+        exception.Error.Code.ShouldBe(ErrorCode.InvalidTransactionTimeout);
+        exception.Error.IsFatal.ShouldBeTrue();
     }
 
     [Fact]

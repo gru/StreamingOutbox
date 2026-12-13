@@ -20,7 +20,7 @@
 - `CdcOutbox:Kafka:EnableIdempotence` — дефолт `true`. Идемпотентный продюсер; обязательное требование транзакций — не отключать.
 - `CdcOutbox:Kafka:BatchNumMessages` — дефолт `10000`. Сообщений на батч клиента.
 - `CdcOutbox:Kafka:LingerMs` — дефолт `5`. Задержка накопления батча клиента, мс. Рекомендация: при низких темпах записи снизить — уменьшает латентность публикации.
-- `CdcOutbox:Kafka:DeliveryTimeoutMs` — дефолт `120000`. Таймаут доставки сообщения, включая ретраи, мс. Рекомендация: `transaction.max.timeout.ms` окружения должен быть ≥ `DeliveryTimeoutMs + 60 000` (транзакционный таймаут выводится этой формулой), иначе инициализация продюсера упадёт.
+- `CdcOutbox:Kafka:DeliveryTimeoutMs` — дефолт `120000`. Таймаут доставки сообщения, включая ретраи, мс. Входит в таймаут транзакции дважды — события и checkpoint-запись батча ограничены им каждая. Рекомендация: `transaction.max.timeout.ms` окружения должен быть ≥ `2 × DeliveryTimeoutMs + 180 000` (транзакционный таймаут выводится этой формулой; дефолт 420 000), иначе срок не стартует — сервис останавливается с терминальной ошибкой запуска: предел проверяет сам `InitTransactions` при получении лидерства.
 - `CdcOutbox:Kafka:MessageSendMaxRetries` — дефолт `2147483647`. Лимит ретраев отправки; фактически ограничен delivery timeout.
 - `CdcOutbox:Kafka:MessageMaxBytes` — дефолт `1000000`. Максимальный размер сообщения, байт. Рекомендация: не больше минимального из `message.max.bytes` брокера и `max.message.bytes` топиков — иначе крупные сообщения будут ретраиться бесконечно.
 
@@ -68,7 +68,7 @@
 | `group.id`                      | `cdc-outbox-<SlotName>`               | контрольная consumer group арбитража на checkpoint-топике: назначение партиции = лидерство     |
 | `session.timeout.ms`            | `ControlSessionTimeoutSeconds × 1000` | должен попадать в границы `group.min/max.session.timeout.ms` окружения                         |
 | `heartbeat.interval.ms`         | `session.timeout.ms / 3`              | правило трёх heartbeat на сессию                                                               |
-| `transaction.timeout.ms`        | `DeliveryTimeoutMs + 60 000`          | окружение: `transaction.max.timeout.ms` ≥ этого значения, иначе инициализация продюсера упадёт |
+| `transaction.timeout.ms`        | `2 × DeliveryTimeoutMs + 180 000`     | бюджет худшего случая батча (события и checkpoint-запись по `DeliveryTimeoutMs`, commit и откат по 60 с) плюс запас 60 с; окружение: `transaction.max.timeout.ms` ≥ этого значения, иначе срок не стартует — терминальная ошибка запуска (остановка хоста) |
 | `acks`                          | `all` (зафиксировано)                 | единственное допустимое для транзакций значение                                                |
 | `enable.idempotence`            | `true` (зафиксировано)                | обязательное требование транзакций                                                             |
 | `partition.assignment.strategy` | `cooperative-sticky` (зафиксировано)  | вернувшийся экземпляр не крадёт лидерство                                                      |
