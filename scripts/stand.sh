@@ -4,9 +4,15 @@
 # Использование: scripts/stand.sh <команда> [аргументы]
 #
 # Жизненный цикл:
-#   up [--build]            поднять стенд и дождаться init-db / kafka-init (exit 0)
+#   up [--build] [--secure] поднять стенд и дождаться init-db / kafka-init (exit 0);
+#                           --secure — secure-режим: Kafka с авторизатором, пара
+#                           cdc-outbox ходит по mTLS с сертификатом из хранилища
+#                           пользователя (STRUCTURE.md «Стенд») — после wipe;
+#                           режим фиксируется в .env.secure и держится до
+#                           следующего wipe, дальнейшие команды — без флагов
 #   down                    остановить контейнеры (тома и контейнеры остаются)
-#   wipe                    полный сброс: контейнеры+сети+тома (reset/wipe.sh)
+#   wipe                    полный сброс: контейнеры+сети+тома (reset/wipe.sh),
+#                           возвращает обычный режим (удаляет .env.secure)
 #   bootstrap               повторный init-db; ОБЯЗАТЕЛЕН после смены primary
 #
 # Диагностика:
@@ -58,6 +64,11 @@ cd "$(dirname "$0")/.."
 
 # .env — порты и пароли (в git не попадает; дефолты как в .env.example)
 if [ -f .env ]; then . ./.env; fi
+# Режим стенда: .env.secure (ставит `up --secure`, удаляет wipe; в .gitignore)
+# экспортирует COMPOSE_FILE с override-файлом и thumbprint клиентского
+# сертификата — пока файл существует, все команды работают в secure-режиме.
+secure_mode() { [ -f .env.secure ]; }
+if secure_mode; then set -a; . ./.env.secure; set +a; fi
 POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-postgres}"
 PATRONI_API_PASSWORD="${PATRONI_API_PASSWORD:-patroni}"
 WRITER_HTTP_PORT="${WRITER_HTTP_PORT:-18080}"
@@ -302,31 +313,72 @@ svc_status() {
 
 stopped_services() { # долгоживущие остановленные контейнеры (one-shot исключены)
   docker compose ps -a --status exited --format '{{.Service}}' 2>/dev/null \
-    | grep -v -e '^init-db$' -e '^kafka-init$' || true
+    | grep -v -e '^init-db$' -e '^kafka-init$' -e '^kafka-pki$' -e '^kafka-acl-init$' \
+      -e '^cdc-outbox-certstore$' || true
 }
 
 # ---------- команды: жизненный цикл ----------
 
+# Secure-режим: выпуск PKI (идемпотентно) и фиксация режима в .env.secure —
+# COMPOSE_FILE с override-файлом и thumbprint клиентского сертификата
+# (CdcOutbox:Kafka:SslCertificateThumbprint). Вызывается до up: thumbprint
+# нужен сервису уже при создании контейнеров.
+secure_init() {
+  echo "Secure-режим: выпуск тестового PKI и фиксация режима в .env.secure"
+  export COMPOSE_FILE="docker-compose.yml:docker-compose.secure.yml"
+  local out thumb
+  out=$(docker compose run --rm --no-deps kafka-pki 2>&1) \
+    || { echo "${RED}kafka-pki не удался:${NC} ${out}"; exit 1; }
+  thumb=$(printf '%s\n' "${out}" | sed -n 's/^THUMBPRINT=//p' | tail -1)
+  if [ -z "${thumb}" ]; then
+    echo "${RED}kafka-pki не вернул thumbprint клиентского сертификата:${NC}"
+    printf '%s\n' "${out}"
+    exit 1
+  fi
+  printf '# Управляется scripts/stand.sh (up --secure); не редактировать. В .gitignore.\nCOMPOSE_FILE=%s\nKAFKA_CLIENT_CERT_THUMBPRINT=%s\n' \
+    "${COMPOSE_FILE}" "${thumb}" > .env.secure
+  export KAFKA_CLIENT_CERT_THUMBPRINT="${thumb}"
+  echo "  Клиентский сертификат сервиса: thumbprint ${thumb}"
+}
+
+# Ожидание one-shot сервиса (Exited 0); при провале — логи и выход.
+await_oneshot() { # $1=сервис
+  if wait_oneshot "$1" 300; then
+    echo "  $1: Exited 0"
+  else
+    echo "${RED}$1 не завершился кодом 0${NC}; последние логи:"
+    docker compose logs --tail 30 "$1" || true
+    exit 1
+  fi
+}
+
 cmd_up() {
-  local build_flag=""
-  if [ "${1:-}" = "--build" ]; then build_flag="--build"; fi
+  local arg build_flag="" secure_flag=""
+  for arg in "$@"; do
+    case "${arg}" in
+      --build) build_flag="--build" ;;
+      --secure) secure_flag="1" ;;
+      *) echo "Неизвестный флаг up: ${arg}"; usage 1 ;;
+    esac
+  done
+  if [ -n "${secure_flag}" ]; then
+    secure_init
+  elif secure_mode; then
+    echo "Режим стенда: secure (.env.secure) — возврат в обычный режим: wipe + up"
+  fi
   docker compose up -d ${build_flag}
   section "Ожидание init-db (первичный bootstrap кластера — до ~3 мин)"
-  if wait_oneshot init-db 300; then
-    echo "  init-db: Exited 0"
-  else
-    echo "${RED}init-db не завершился кодом 0${NC}; последние логи:"
-    docker compose logs --tail 30 init-db || true
-    exit 1
+  await_oneshot init-db
+  await_oneshot kafka-init
+  if secure_mode; then
+    await_oneshot kafka-acl-init
+    await_oneshot cdc-outbox-certstore
   fi
-  if wait_oneshot kafka-init 300; then
-    echo "  kafka-init: Exited 0"
-  else
-    echo "${RED}kafka-init не завершился кодом 0${NC}; последние логи:"
-    docker compose logs --tail 30 kafka-init || true
-    exit 1
-  fi
-  echo "Стенд поднят. Полная проверка: ./scripts/stand.sh check"
+  echo "Стенд поднят ($(stand_mode_name)). Полная проверка: ./scripts/stand.sh check"
+}
+
+stand_mode_name() {
+  if secure_mode; then echo "secure-режим: Kafka mTLS + ACL"; else echo "обычный режим"; fi
 }
 
 cmd_down() {
@@ -337,6 +389,7 @@ cmd_down() {
 # ---------- команды: диагностика ----------
 
 cmd_status() {
+  echo "Режим:      $(stand_mode_name)"
   docker compose ps -a
   echo
   echo "Patroni:    $(patroni_summary)"
@@ -382,7 +435,9 @@ cmd_check() {
     st=$(container_status "${s}")
     if echo "${st}" | grep -q '^Up'; then ok "${s}: ${st} (без healthcheck — target-up в Prometheus)"; else bad "${s}: ${st:-<нет контейнера>}"; fi
   done
-  for s in init-db kafka-init; do
+  local oneshots="init-db kafka-init"
+  if secure_mode; then oneshots="${oneshots} kafka-pki kafka-acl-init cdc-outbox-certstore"; fi
+  for s in ${oneshots}; do
     st=$(container_status "${s}")
     if echo "${st}" | grep -q '^Exited (0)'; then ok "${s}: Exited 0"; else bad "${s}: ${st:-<нет контейнера>}"; fi
   done
@@ -465,6 +520,66 @@ cmd_check() {
     echo "${kdescck}" | grep -q 'min.insync.replicas=2' && ok "min.insync.replicas=2" || bad "min.insync.replicas != 2"
   else
     bad "topic не описывается (kafka1 недоступен или topic нет)"
+  fi
+
+  if secure_mode; then
+    section "Kafka: secure-режим (mTLS + ACL)"
+    local authorizer acl_list ssl_proto ssl_thumbprint ssl_file
+    authorizer=$(docker compose exec -T kafka1 grep -E '^authorizer\.class\.name=' /opt/kafka/config/server.properties 2>/dev/null || true)
+    if echo "${authorizer}" | grep -q 'StandardAuthorizer'; then
+      ok "StandardAuthorizer включён"
+    else
+      bad "авторизатор не включён (${authorizer:-server.properties недоступен})"
+    fi
+    for s in kafka1 kafka2 kafka3; do
+      if docker compose exec -T "${s}" bash -c '</dev/tcp/localhost/9095' >/dev/null 2>&1; then
+        ok "${s}: SSL-листенер :9095 открыт"
+      else
+        bad "${s}: SSL-листенер :9095 недоступен"
+      fi
+    done
+    # права принципала — таблица ACL AGENTS.md «Контракт с Kafka-окружением»:
+    # ровно записи контракта (5 ресурсов), без чужих принципалов
+    acl_list=$(docker compose exec -T kafka1 /opt/kafka/bin/kafka-acls.sh \
+      --bootstrap-server kafka1:9092 --list 2>/dev/null || true)
+    if printf '%s\n' "${acl_list}" | python3 -c '
+import re, sys
+expected = {
+    "GROUP:cdc-outbox-outbox_slot": ["DESCRIBE", "READ"],
+    "GROUP:cdc-outbox-checkpoint-reader": ["DESCRIBE"],
+    "TOPIC:cdc-checkpoints": ["DESCRIBE", "READ", "WRITE"],
+    "TOPIC:outbox.events": ["DESCRIBE", "WRITE"],
+    "TRANSACTIONAL_ID:cdc-outbox-outbox_slot": ["DESCRIBE", "WRITE"],
+}
+expected = {k: sorted(v) for k, v in expected.items()}
+actual, resource, foreign = {}, None, False
+for line in sys.stdin.read().splitlines():
+    match = re.search(r"resourceType=(\w+), name=([^,]+), patternType=", line)
+    if match:
+        resource = match.group(1) + ":" + match.group(2)
+        actual[resource] = []
+        continue
+    match = re.search(r"principal=([^,]+), host=\*, operation=(\w+), permissionType=(\w+)", line)
+    if match and resource:
+        principal, operation, permission = match.groups()
+        foreign = foreign or principal != "User:CN=cdc-outbox" or permission != "ALLOW"
+        actual[resource].append(operation)
+actual = {k: sorted(v) for k, v in actual.items()}
+print("ok" if actual == expected and not foreign else "mismatch")
+' | grep -q '^ok$'; then
+      ok "ACL принципала User:CN=cdc-outbox — ровно записи контракта (5 ресурсов)"
+    else
+      bad "ACL принципала расходятся с контрактом AGENTS.md:"
+      printf '%s\n' "${acl_list}"
+    fi
+    ssl_proto=$(docker compose exec -T cdc-outbox-1 printenv CDCOUTBOX__KAFKA__SECURITYPROTOCOL 2>/dev/null || true)
+    ssl_thumbprint=$(docker compose exec -T cdc-outbox-1 printenv CDCOUTBOX__KAFKA__SSLCERTIFICATETHUMBPRINT 2>/dev/null || true)
+    ssl_file=$(docker compose exec -T cdc-outbox-1 printenv CDCOUTBOX__KAFKA__SSLCERTIFICATELOCATION 2>/dev/null || true)
+    if [ "${ssl_proto}" = "ssl" ] && [ -n "${ssl_thumbprint}" ] && [ -z "${ssl_file}" ]; then
+      ok "cdc-outbox-1: SecurityProtocol=ssl, сертификат из хранилища (thumbprint задан, файловая пара не задана)"
+    else
+      bad "cdc-outbox-1: SecurityProtocol='${ssl_proto}', thumbprint='${ssl_thumbprint}', SslCertificateLocation='${ssl_file}'"
+    fi
   fi
 
   section "Сервисы тестового контура"

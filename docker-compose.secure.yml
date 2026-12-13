@@ -1,0 +1,151 @@
+# Secure-режим стенда (STRUCTURE.md «Стенд»; контракт — AGENTS.md
+# «Контракт с Kafka-окружением» → «Secure-режим стенда»): override поверх
+# docker-compose.yml, подхватывается через COMPOSE_FILE из .env.secure
+# (управляет scripts/stand.sh up --secure). Базовый файл не меняется.
+#
+# Kafka: PLAINTEXT :9092 остаётся инфраструктуральным листенером (kafka-init,
+# kafka-exporter, валидатор, CLI-команды скриптов, трафик между брокерами) —
+# его принципал ANONYMOUS объявлен super user. Добавляются SSL :9095 (mTLS,
+# только внутри docker-сети) и StandardAuthorizer. Через SSL ходит только пара
+# cdc-outbox — принципал User:CN=cdc-outbox, права — таблица ACL AGENTS.md.
+
+volumes:
+  kafka_pki: {}
+  kafka_pki_public: {}
+  cdc_outbox_certstore: {}
+
+# Авторизатор и хранилища ключей брокеров. Пароли — файлом в /etc/kafka/secrets:
+# схема секретов образа apache/kafka (KAFKA_SSL_*_FILENAME / *_CREDENTIALS —
+# скрипт configure образа сам выводит из них location и password). Имя
+# хранилища ключей — у каждого брокера своё (SAN = имя брокера: проверка имени
+# листенера клиентами).
+x-kafka-ssl-env: &kafka-ssl-env
+  KAFKA_LISTENERS: PLAINTEXT://:9092,SSL://:9095,CONTROLLER://:9093
+  KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,SSL:SSL
+  KAFKA_AUTHORIZER_CLASS_NAME: org.apache.kafka.metadata.authorizer.StandardAuthorizer
+  KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: "false"
+  KAFKA_SUPER_USERS: User:ANONYMOUS
+  KAFKA_SSL_KEYSTORE_TYPE: PKCS12
+  KAFKA_SSL_KEY_CREDENTIALS: credentials
+  KAFKA_SSL_KEYSTORE_CREDENTIALS: credentials
+  KAFKA_SSL_TRUSTSTORE_FILENAME: truststore.p12
+  KAFKA_SSL_TRUSTSTORE_TYPE: PKCS12
+  KAFKA_SSL_TRUSTSTORE_CREDENTIALS: credentials
+  KAFKA_SSL_CLIENT_AUTH: required
+
+x-pki-env: &pki-env
+  PKI_DIR: /pki
+  PKI_PUBLIC_DIR: /pki-public
+  PKI_PASSWORD: ${KAFKA_SSL_PASSWORD:-kafka_ssl_secret}
+  PKI_CLIENT_CN: cdc-outbox
+  PKI_BROKERS: kafka1 kafka2 kafka3
+
+services:
+
+  # Тестовое PKI: CA, сертификаты брокеров и клиентский сертификат сервиса.
+  # Идемпотентен — повторный запуск печатает thumbprint существующего клиента.
+  kafka-pki:
+    image: apache/kafka:3.9.0
+    user: "0:0"
+    environment:
+      <<: *pki-env
+    networks: [outbox-net]
+    volumes:
+      - kafka_pki:/pki
+      - kafka_pki_public:/pki-public
+      - ./infrastructure/kafka-security/gen-pki.sh:/gen-pki.sh:ro
+    entrypoint: ["bash", "/gen-pki.sh"]
+    restart: "no"
+
+  kafka1:
+    environment:
+      <<: *kafka-ssl-env
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka1:9092,SSL://kafka1:9095
+      KAFKA_SSL_KEYSTORE_FILENAME: kafka1.p12
+    volumes:
+      - kafka_pki:/etc/kafka/secrets:ro
+    depends_on:
+      kafka-pki: {condition: service_completed_successfully}
+
+  kafka2:
+    environment:
+      <<: *kafka-ssl-env
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka2:9092,SSL://kafka2:9095
+      KAFKA_SSL_KEYSTORE_FILENAME: kafka2.p12
+    volumes:
+      - kafka_pki:/etc/kafka/secrets:ro
+    depends_on:
+      kafka-pki: {condition: service_completed_successfully}
+
+  kafka3:
+    environment:
+      <<: *kafka-ssl-env
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka3:9092,SSL://kafka3:9095
+      KAFKA_SSL_KEYSTORE_FILENAME: kafka3.p12
+    volumes:
+      - kafka_pki:/etc/kafka/secrets:ro
+    depends_on:
+      kafka-pki: {condition: service_completed_successfully}
+
+  # Права принципала outbox-сервиса — таблица ACL AGENTS.md; после создания
+  # топиков (kafka-init). Топики и слот — те же, что у сервиса в базовом файле.
+  kafka-acl-init:
+    image: apache/kafka:3.9.0
+    networks: [outbox-net]
+    environment:
+      ACL_BOOTSTRAP: kafka1:9092
+      ACL_CLIENT_CERT: /pki/client.crt
+      ACL_SLOT: ${CDCOUTBOX__REPLICATION__SLOTNAME:-outbox_slot}
+      ACL_EVENTS_TOPIC: outbox.events
+      ACL_CHECKPOINT_TOPIC: cdc-checkpoints
+    volumes:
+      - kafka_pki:/pki:ro
+      - ./infrastructure/kafka-security/apply-acls.sh:/apply-acls.sh:ro
+    entrypoint: ["bash", "/apply-acls.sh"]
+    restart: "no"
+    depends_on:
+      kafka-init: {condition: service_completed_successfully}
+
+  # Установщик сертификата: p12 клиента — в хранилище пользователя .NET
+  # (CurrentUser/My) на томе, который контейнеры cdc-outbox монтируют read-only.
+  cdc-outbox-certstore:
+    build: ./testloop/CertStoreInstaller
+    image: streaming-outbox/certstore-installer:net8.0
+    environment:
+      CERTSTORE__PFXPATH: /pki/client.p12
+      CERTSTORE__PFXPASSWORD: ${KAFKA_SSL_PASSWORD:-kafka_ssl_secret}
+    networks: [outbox-net]
+    volumes:
+      - kafka_pki_public:/pki:ro
+      - cdc_outbox_certstore:/home/app/.dotnet
+    restart: "no"
+    depends_on:
+      kafka-pki: {condition: service_completed_successfully}
+
+  # Пара cdc-outbox — по mTLS: сертификат только из хранилища (thumbprint),
+  # файловая пара не задана; thumbprint в .env.secure ставит stand.sh.
+  cdc-outbox-1:
+    environment:
+      CDCOUTBOX__KAFKA__BOOTSTRAPSERVERS: kafka1:9095,kafka2:9095,kafka3:9095
+      CDCOUTBOX__KAFKA__SECURITYPROTOCOL: ssl
+      CDCOUTBOX__KAFKA__SSLCALOCATION: /etc/kafka-ssl/ca.crt
+      CDCOUTBOX__KAFKA__SSLCERTIFICATETHUMBPRINT: ${KAFKA_CLIENT_CERT_THUMBPRINT:-}
+    volumes:
+      - kafka_pki_public:/etc/kafka-ssl:ro
+      - cdc_outbox_certstore:/home/app/.dotnet:ro
+    depends_on:
+      kafka-acl-init: {condition: service_completed_successfully}
+      cdc-outbox-certstore: {condition: service_completed_successfully}
+
+  cdc-outbox-2:
+    environment:
+      CDCOUTBOX__KAFKA__BOOTSTRAPSERVERS: kafka1:9095,kafka2:9095,kafka3:9095
+      CDCOUTBOX__KAFKA__SECURITYPROTOCOL: ssl
+      CDCOUTBOX__KAFKA__SSLCALOCATION: /etc/kafka-ssl/ca.crt
+      CDCOUTBOX__KAFKA__SSLCERTIFICATETHUMBPRINT: ${KAFKA_CLIENT_CERT_THUMBPRINT:-}
+    volumes:
+      - kafka_pki_public:/etc/kafka-ssl:ro
+      - cdc_outbox_certstore:/home/app/.dotnet:ro
+    depends_on:
+      kafka-acl-init: {condition: service_completed_successfully}
+      cdc-outbox-certstore: {condition: service_completed_successfully}
