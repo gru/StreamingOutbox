@@ -241,6 +241,7 @@ public sealed class PartitionRecoveryAndMaintenanceTests
         published.ShouldBe(2);
 
         producer.Produced.Count.ShouldBe(2);
+        producer.Produced.ShouldAllBe(item => item.Message.Timestamp.Equals(Timestamp.Default));
         producer.TransactionCalls.ShouldBe(["begin", "commit"]);
         var exported = await MetricsExport.ExportAsync(prometheus);
         exported.ShouldContain("outbox_processor_sent_messages_total{slot=\"it_slot\"} 2");

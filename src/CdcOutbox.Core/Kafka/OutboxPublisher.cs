@@ -153,7 +153,6 @@ public sealed class OutboxPublisher(
                     Key = pending.Message.Key,
                     Value = pending.Message.Body,
                     Headers = pending.Headers,
-                    Timestamp = new Timestamp(pending.Message.CreatedAt, TimestampType.CreateTime),
                 };
                 pending.StartedTicks = Stopwatch.GetTimestamp();
                 metrics.AdjustPendingEvents(1);
@@ -665,7 +664,6 @@ public sealed class OutboxPublisher(
                 Key = pending.Message.Key,
                 Value = pending.Message.Body,
                 Headers = pending.Headers,
-                Timestamp = new Timestamp(pending.Message.CreatedAt, TimestampType.CreateTime),
             };
             pending.StartedTicks = Stopwatch.GetTimestamp();
             metrics.AdjustPendingEvents(1);

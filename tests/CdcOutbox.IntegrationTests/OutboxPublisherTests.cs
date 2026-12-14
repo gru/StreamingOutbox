@@ -6,6 +6,7 @@ using CdcOutbox.Core.Kafka;
 using CdcOutbox.Core.Metrics;
 using CdcOutbox.Core.Processing;
 using CdcOutbox.Core.Replication;
+using Confluent.Kafka;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Prometheus;
@@ -64,6 +65,7 @@ public sealed class OutboxPublisherTests(IntegrationFixture fixture)
         var publishing = publisher.PublishAsync(channel.Reader, cts.Token);
         var reading = reader.ReadAsync(channel.Writer, cts.Token);
 
+        var sendWindowStart = DateTime.UtcNow;
         var createdAt = new DateTime(2026, 10, 17, 6, 42, 11, 123, 456, DateTimeKind.Utc);
         await fixture.EmitOutboxMessagesAsync(
             prefix,
@@ -72,12 +74,18 @@ public sealed class OutboxPublisherTests(IntegrationFixture fixture)
             IntegrationFixture.CreateMessage(3, topic, [0x05], [0x06], createdAt));
 
         var consumed = fixture.ConsumeTopic(topic, expected: 3);
+        var sendWindowEnd = DateTime.UtcNow;
         consumed.Count.ShouldBe(3);
         consumed.ShouldAllBe(result => result.Topic == topic);
         consumed.Select(result => result.Message.Key)
             .ShouldContain(key => key.SequenceEqual(new byte[] { 0x0a, 0x0b, 0x0c }));
         consumed.Select(result => result.Message.Value)
             .ShouldContain(value => value.SequenceEqual(new byte[] { 0xde, 0xad, 0xbe, 0xef }));
+        var recordTimestamps = consumed.Select(result => result.Message.Timestamp).ToList();
+        recordTimestamps.ShouldAllBe(timestamp => timestamp.Type == TimestampType.CreateTime);
+        recordTimestamps.ShouldAllBe(timestamp => timestamp.UtcDateTime >= sendWindowStart.AddSeconds(-1));
+        recordTimestamps.ShouldAllBe(timestamp => timestamp.UtcDateTime <= sendWindowEnd.AddSeconds(1));
+        recordTimestamps.ShouldAllBe(timestamp => timestamp.UtcDateTime > createdAt);
 
         await cts.CancelAsync();
         await Wait.SwallowAsync(publishing);

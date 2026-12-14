@@ -23,7 +23,7 @@ public sealed class OutboxPublisherTests
     private static readonly ClusterIdentity Identity = new(741852963L, 1);
 
     [Fact]
-    public async Task Publish_SendsKeyBodyTopicAndCreateTimeTimestamp()
+    public async Task Publish_SendsKeyBodyTopicWithoutTimestamp()
     {
         var registry = new CollectorRegistry();
         var metrics = new OutboxMetrics(registry, slotName: "it_slot");
@@ -43,8 +43,7 @@ public sealed class OutboxPublisherTests
         first.Partition.ShouldBe(Partition.Any);
         first.Message.Key.ShouldBe(Encoding.UTF8.GetBytes("k1"));
         first.Message.Value.ShouldBe(Encoding.UTF8.GetBytes("body-k1"));
-        first.Message.Timestamp.Type.ShouldBe(TimestampType.CreateTime);
-        first.Message.Timestamp.UtcDateTime.ShouldBe(createdAt);
+        first.Message.Timestamp.ShouldBe(Timestamp.Default);
         var text = await MetricsExport.ExportAsync(registry);
         text.ShouldContain("outbox_processor_sent_messages_total{slot=\"it_slot\"} 2");
         text.ShouldContain("outbox_processor_pending_events_current{slot=\"it_slot\"} 0");
