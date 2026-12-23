@@ -8,6 +8,8 @@
 |---|---|
 | `src/CdcOutbox.Core` | вся логика стриминга: чтение слота, парсинг, публикация в Kafka, контрольные точки, лидерство Active-Passive, метрики, конфигурация |
 | `src/CdcOutbox.Host` | хост сервиса (ASP.NET Core): `Program.cs`, health-эндпоинты, `/metrics`, бюджет остановки |
+| `src/CdcOutbox.Migrations` | образец DbUp-миграций объектов БД outbox-сервиса (последовательность, функции записи, publication, страховочные партиции) в заранее созданной схеме `outbox`, без ролей и грантов; в стенд и образ сервиса не входит — объекты стенда по-прежнему создаёт `init-db`; применение проверяют интеграционные тесты `MigrationsTests` (AGENTS.md «Миграции объектов БД (пример)») |
+| `src/CdcOutbox.Writer` | образец помощников записи outbox-сообщений для сервиса-потребителя (`OutboxWriter`, `OutboxMessage`, `OutboxHeaders`, `ObxFrameEncoder`): отправка в транзакции бизнес-изменения — в транзакции Npgsql или в ambient-транзакции (`TransactionScope`) — через функции `outbox.emit_message`/`publish_message`/`emit_frame`; приложением не используется — на него не ссылаются ни сервис, ни `testloop/Writer`; проверяют unit- и интеграционные тесты `OutboxWriterTests` (AGENTS.md «Помощники записи сообщений (пример)») |
 | `tests/CdcOutbox.UnitTests` | unit-тесты продукта — чистая логика без живых PostgreSQL/Kafka |
 | `tests/CdcOutbox.IntegrationTests` | интеграционные тесты на реальных PostgreSQL/Kafka (одноразовый мини-стенд `docker-compose.tests.yml`); тесты восстановления после pg_upgrade/dump/restore поднимают одноразовые кластеры внутри `pg-it` (`initdb`/`pg_ctl`/`pg_dump`/`pg_upgrade` через суперпользовательский `COPY … TO PROGRAM`) |
 | `testloop/Writer` | генератор нагрузки: пишет батчи в WAL одним кадром OBX v1 (`outbox.emit_frame`), HTTP `:18080` |
@@ -17,7 +19,7 @@
 | `testloop/IntegrationTests` | контрактные тесты тестового контура (формат сообщения Writer → Kafka → KafkaValidator, без стенда) |
 | `testloop/CertStoreInstaller` | stand-инструмент secure-режима: импортирует p12 клиентского сертификата в хранилище пользователя .NET (`CurrentUser/My`) на volume, который монтируют контейнеры `cdc-outbox` (one-shot `cdc-outbox-certstore`) |
 
-Writer и KafkaValidator — самостоятельные сервисы тестового контура: общего кода с outbox-сервисом и между собой не имеют. `CertStoreInstaller` — stand-инструмент в той же папке solution, общего кода с остальными проектами не имеет.
+Writer и KafkaValidator — самостоятельные сервисы тестового контура: общего кода с outbox-сервисом и между собой не имеют. `CertStoreInstaller` — stand-инструмент в той же папке solution, общего кода с остальными проектами не имеет. `CdcOutbox.Migrations` и `CdcOutbox.Writer` — образцы для сред развёртывания и сервисов-потребителей: в папке solution `src`, приложением не используются (общего кода с `CdcOutbox.Core` не имеют, в стенд и образ сервиса не входят).
 
 ## Каталоги
 

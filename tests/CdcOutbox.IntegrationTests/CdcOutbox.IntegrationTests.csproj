@@ -23,6 +23,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\CdcOutbox.Core\CdcOutbox.Core.csproj" />
+    <ProjectReference Include="..\..\src\CdcOutbox.Migrations\CdcOutbox.Migrations.csproj" />
+    <ProjectReference Include="..\..\src\CdcOutbox.Writer\CdcOutbox.Writer.csproj" />
   </ItemGroup>
 
 </Project>
